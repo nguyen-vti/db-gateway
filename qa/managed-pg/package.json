@@ -1,0 +1,8 @@
+{
+  "dependencies": {
+    "pg87": "npm:pg@8.7.3",
+    "pg811": "npm:pg@8.11.5"
+  },
+  "name": "db-gateway-managed-pg-fixtures",
+  "private": true
+}

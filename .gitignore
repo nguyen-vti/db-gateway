@@ -6,3 +6,5 @@ bin/
 qa/node_modules/
 qa/package-lock.json
 *.log
+
+qa/**/node_modules/

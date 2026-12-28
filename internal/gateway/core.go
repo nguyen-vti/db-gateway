@@ -2,11 +2,14 @@ package gateway
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"github.com/nguyen-vti/db-gateway/internal/adapter"
 	"github.com/nguyen-vti/db-gateway/internal/adapters"
 	"github.com/nguyen-vti/db-gateway/internal/analytics"
+	"github.com/nguyen-vti/db-gateway/internal/proxy"
+	"github.com/nguyen-vti/db-gateway/internal/proxy/postgresql"
 	"io"
 	"net"
 	"regexp"
@@ -20,14 +23,16 @@ import (
 
 type Upstream = adapter.Upstream
 type Route struct {
-	ID             string            `json:"id"`
-	Name           string            `json:"name"`
-	Kind           string            `json:"kind"`
-	Group          string            `json:"group"`
-	Listen         string            `json:"listen"`
-	Targets        map[string]string `json:"targets"`
-	Active         string            `json:"active"`
-	MaxConnections int               `json:"max_connections"`
+	ID             string               `json:"id"`
+	Name           string               `json:"name"`
+	Kind           string               `json:"kind"`
+	Group          string               `json:"group"`
+	Listen         string               `json:"listen"`
+	Targets        map[string]string    `json:"targets"`
+	Active         string               `json:"active"`
+	MaxConnections int                  `json:"max_connections"`
+	Mode           string               `json:"mode,omitempty"`
+	Managed        *proxy.ManagedConfig `json:"managed,omitempty"`
 }
 type Audit struct {
 	Timestamp string `json:"timestamp"`
@@ -58,9 +63,12 @@ type config struct {
 	Routes          map[string]Route    `json:"routes"`
 	Version         int64               `json:"version"`
 	UpstreamSecrets map[string]string   `json:"upstream_secrets,omitempty"`
+	RouteSecrets    map[string]string   `json:"route_secrets,omitempty"`
 }
 type runtimeRoute struct {
 	route                                 Route
+	pg                                    *postgresql.Proxy
+	handshakes                            map[net.Conn]struct{}
 	listener                              net.Listener
 	sessions                              map[*session]struct{}
 	paused, closed                        bool
@@ -101,16 +109,18 @@ func (s *session) attach(c net.Conn) bool {
 }
 
 type Gateway struct {
-	ops     sync.Mutex
-	mu      sync.Mutex
-	cfg     config
-	store   *Store
-	Queries *analytics.Manager
-	runtime map[string]*runtimeRoute
-	changed chan struct{}
-	done    chan struct{}
-	closed  bool
-	workers sync.WaitGroup
+	ops            sync.Mutex
+	mu             sync.Mutex
+	cfg            config
+	store          *Store
+	Queries        *analytics.Manager
+	runtime        map[string]*runtimeRoute
+	changed        chan struct{}
+	done           chan struct{}
+	closed         bool
+	workers        sync.WaitGroup
+	managedEnabled bool
+	managedTLS     *tls.Config
 }
 
 var slug = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
@@ -156,6 +166,21 @@ func limit(r Route) int {
 	return r.MaxConnections
 }
 func validateRoute(c config, r Route) error {
+	switch mode(r) {
+	case proxy.Transparent:
+		if r.Managed != nil {
+			return errors.New("transparent route cannot have managed configuration")
+		}
+	case proxy.Managed:
+		if r.Kind != "postgresql" {
+			return errors.New("managed mode currently supports PostgreSQL only")
+		}
+		if e := r.Managed.Validate(r.Targets); e != nil {
+			return e
+		}
+	default:
+		return errors.New("invalid route mode")
+	}
 	if limit(r) < 1 || limit(r) > 100000 {
 		return errors.New("max_connections must be between 1 and 100000")
 	}
@@ -172,6 +197,9 @@ func validateRoute(c config, r Route) error {
 		u, ok := c.Upstreams[id]
 		if !ok || u.Kind != r.Kind || u.Environment != env {
 			return errors.New("target missing or environment/protocol mismatch")
+		}
+		if mode(r) == proxy.Managed && (u.User == "" || u.Probe != "protocol") {
+			return errors.New("managed upstream requires explicit authentication and protocol preflight")
 		}
 		if u.Address == r.Listen {
 			return errors.New("route cannot target itself")
@@ -201,7 +229,10 @@ func validateRoute(c config, r Route) error {
 	return nil
 }
 func clone(c config) config {
-	out := config{Upstreams: map[string]Upstream{}, Routes: map[string]Route{}, Version: c.Version, UpstreamSecrets: map[string]string{}}
+	out := config{Upstreams: map[string]Upstream{}, Routes: map[string]Route{}, Version: c.Version, UpstreamSecrets: map[string]string{}, RouteSecrets: map[string]string{}}
+	for k, v := range c.RouteSecrets {
+		out.RouteSecrets[k] = v
+	}
 	for k, v := range c.UpstreamSecrets {
 		out.UpstreamSecrets[k] = v
 	}
@@ -209,8 +240,7 @@ func clone(c config) config {
 		out.Upstreams[k] = v
 	}
 	for k, v := range c.Routes {
-		v.Targets = cloneTargets(v.Targets)
-		out.Routes[k] = v
+		out.Routes[k] = cloneRoute(v)
 	}
 	return out
 }
@@ -242,19 +272,41 @@ func OpenGateway(path string) (*Gateway, error) {
 			return nil, e
 		}
 	}
+	enabled, tlsConfig, e := managedSettings()
+	if e != nil {
+		s.close()
+		return nil, e
+	}
 	qm, e := analytics.NewManager(s.db)
 	if e != nil {
 		s.close()
 		return nil, e
 	}
-	g := &Gateway{Queries: qm, store: s, cfg: c, runtime: map[string]*runtimeRoute{}, changed: make(chan struct{}), done: make(chan struct{})}
+	g := &Gateway{managedEnabled: enabled, managedTLS: tlsConfig, Queries: qm, store: s, cfg: c, runtime: map[string]*runtimeRoute{}, changed: make(chan struct{}), done: make(chan struct{})}
 	for _, u := range c.Upstreams {
 		if e = validateUpstream(u); e != nil {
 			g.Close()
 			return nil, e
 		}
 	}
+	for id := range c.RouteSecrets {
+		r, ok := c.Routes[id]
+		if !ok || mode(r) != proxy.Managed {
+			g.Close()
+			return nil, errors.New("invalid managed credential association")
+		}
+	}
 	for _, r := range c.Routes {
+		if e = g.validateManaged(r); e != nil {
+			g.Close()
+			return nil, e
+		}
+		if mode(r) == proxy.Managed {
+			if _, e = g.routeVerifier(r); e != nil {
+				g.Close()
+				return nil, e
+			}
+		}
 		if e = validateRoute(c, r); e != nil {
 			g.Close()
 			return nil, e
@@ -264,7 +316,7 @@ func OpenGateway(path string) (*Gateway, error) {
 			g.Close()
 			return nil, fmt.Errorf("listen %s: %w", r.ID, err)
 		}
-		rt := &runtimeRoute{route: r, listener: l, sessions: map[*session]struct{}{}}
+		rt := g.newRuntime(r, l)
 		g.runtime[r.ID] = rt
 	}
 	for _, rt := range g.runtime {
@@ -283,25 +335,57 @@ func (g *Gateway) start(rt *runtimeRoute) {
 				return
 			}
 			g.mu.Lock()
-			if g.closed || rt.closed || rt.inflight >= limit(rt.route) {
+			overLimit := rt.inflight >= limit(rt.route)
+			// Reserve a small bounded handshake budget for authenticated
+			// cancellation packets at the connection limit. Normal connections
+			// in that reserve are rejected before backend auth.
+			if g.closed || rt.closed || (overLimit && (rt.pg == nil || rt.inflight >= limit(rt.route)+8)) {
 				rt.rejected.Add(1)
 				g.mu.Unlock()
 				c.Close()
 				continue
 			}
 			rt.inflight++
+			if rt.pg != nil {
+				rt.handshakes[c] = struct{}{}
+			}
 			g.mu.Unlock()
 			g.workers.Add(1)
 			go func() {
 				defer g.workers.Done()
 				defer func() { g.mu.Lock(); rt.inflight--; g.signal(); g.mu.Unlock() }()
-				g.forward(rt, c)
+				g.forward(rt, c, overLimit)
 			}()
 		}
 	}()
 }
-func (g *Gateway) forward(rt *runtimeRoute, c net.Conn) {
+func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 	defer c.Close()
+	// Parse managed startup before admission; cancel packets bypass the pause barrier.
+	var front *postgresql.Client
+	if rt.pg != nil {
+		var e error
+		front, e = rt.pg.Begin(c)
+		g.mu.Lock()
+		delete(rt.handshakes, c)
+		g.mu.Unlock()
+		if e != nil {
+			rt.failures.Add(1)
+			return
+		}
+		if front == nil {
+			return
+		}
+		if overLimit {
+			rt.rejected.Add(1)
+			front.RejectLimit()
+			return
+		}
+
+	}
+	var route Route
+	var verifier proxy.Verifier
+	var resolveErr error
 	var s *session
 	var u Upstream
 	deadline := time.NewTimer(30 * time.Second)
@@ -316,7 +400,14 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn) {
 			ctx, cancel := context.WithCancel(context.Background())
 			s = &session{client: c, ctx: ctx, cancel: cancel}
 			rt.sessions[s] = struct{}{}
-			u = g.cfg.Upstreams[rt.route.Targets[rt.route.Active]]
+			route = cloneRoute(rt.route)
+			u = g.cfg.Upstreams[route.Targets[route.Active]]
+			if rt.pg != nil {
+				u, resolveErr = g.resolveUpstream(u)
+				if resolveErr == nil {
+					verifier, resolveErr = g.routeVerifier(route)
+				}
+			}
 			rt.accepted.Add(1)
 			g.mu.Unlock()
 			break
@@ -332,8 +423,23 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn) {
 		}
 	}
 	defer func() { s.close(); g.mu.Lock(); delete(rt.sessions, s); g.signal(); g.mu.Unlock() }()
-	dialer := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	b, e := dialer.DialContext(s.ctx, "tcp", u.Address)
+	var b net.Conn
+	var e error
+	if rt.pg != nil {
+		if resolveErr != nil {
+			rt.failures.Add(1)
+			return
+		}
+		var release func()
+		b, release, e = rt.pg.Connect(s.ctx, front, route.Managed.GatewayUser, verifier, route.Managed.Mappings[route.Active], u)
+		if release != nil {
+			defer release()
+		}
+		c = front.Conn
+	} else {
+		dialer := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+		b, e = dialer.DialContext(s.ctx, "tcp", u.Address)
+	}
 	if e != nil {
 		if s.ctx.Err() == nil {
 			rt.failures.Add(1)
@@ -359,7 +465,7 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn) {
 	go copyOne(b, c, false)
 	go copyOne(c, b, true)
 	first := <-ch
-	if first.err != nil {
+	if rt.pg != nil || first.err != nil {
 		s.close()
 	}
 	second := <-ch
@@ -384,6 +490,9 @@ func (g *Gateway) Close() {
 	for _, rt := range g.runtime {
 		rt.closed = true
 		rt.listener.Close()
+		for c := range rt.handshakes {
+			c.Close()
+		}
 		for s := range rt.sessions {
 			s.close()
 		}
@@ -487,7 +596,13 @@ func (g *Gateway) DeleteUpstream(id string) error {
 	delete(c.UpstreamSecrets, id)
 	return g.commit(c, event("upstream.delete", id, "", "ok"))
 }
-func (g *Gateway) PutRoute(r Route) error {
+func (g *Gateway) PutRoute(r Route) error { return g.PutRouteWithPassword(r, nil) }
+func (g *Gateway) PutRouteWithPassword(r Route, password *string) error {
+	r = cloneRoute(r)
+	r.Mode = mode(r)
+	if r.Managed != nil {
+		r.Managed.PasswordStored = false
+	}
 	g.ops.Lock()
 	defer g.ops.Unlock()
 	g.mu.Lock()
@@ -498,12 +613,17 @@ func (g *Gateway) PutRoute(r Route) error {
 	if e := validateRoute(g.cfg, r); e != nil {
 		return e
 	}
-	r.Targets = cloneTargets(r.Targets)
+	if e := g.validateManaged(r); e != nil {
+		return e
+	}
 	c := clone(g.cfg)
+	if e := g.setRouteCredential(&c, r, password); e != nil {
+		return e
+	}
 	c.Routes[r.ID] = r
 	if rt, ok := g.runtime[r.ID]; ok {
 		old := rt.route
-		if old.Active != r.Active || old.Targets[old.Active] != r.Targets[r.Active] || old.Kind != r.Kind || old.Listen != r.Listen || old.Group != r.Group {
+		if mode(old) != mode(r) || old.Active != r.Active || old.Targets[old.Active] != r.Targets[r.Active] || old.Kind != r.Kind || old.Listen != r.Listen || old.Group != r.Group {
 			return errors.New("active destination, protocol, group and listener cannot be changed in-place; use switch or create a new route")
 		}
 		if e := g.commit(c, event("route.save", r.ID, r.Group, "ok")); e != nil {
@@ -520,7 +640,7 @@ func (g *Gateway) PutRoute(r Route) error {
 		l.Close()
 		return e
 	}
-	rt := &runtimeRoute{route: r, listener: l, sessions: map[*session]struct{}{}}
+	rt := g.newRuntime(r, l)
 	g.runtime[r.ID] = rt
 	g.start(rt)
 	return nil
@@ -542,6 +662,7 @@ func (g *Gateway) DeleteRoute(id string) error {
 	}
 	c := clone(g.cfg)
 	delete(c.Routes, id)
+	delete(c.RouteSecrets, id)
 	if e := g.commit(c, event("route.delete", id, "", "ok")); e != nil {
 		return e
 	}
@@ -690,9 +811,12 @@ func (g *Gateway) State() State {
 	}
 	sort.Slice(s.Upstreams, func(i, j int) bool { return s.Upstreams[i].ID < s.Upstreams[j].ID })
 	for _, rt := range g.runtime {
-		r := rt.route
+		r := cloneRoute(rt.route)
+		r.Mode = mode(r)
+		if r.Managed != nil {
+			_, r.Managed.PasswordStored = g.cfg.RouteSecrets[r.ID]
+		}
 		r.MaxConnections = limit(r)
-		r.Targets = cloneTargets(r.Targets)
 		s.Routes = append(s.Routes, RouteView{Route: r, Connections: len(rt.sessions), Pending: rt.inflight - len(rt.sessions), Rejected: rt.rejected.Load(), Paused: rt.paused, Accepted: rt.accepted.Load(), Errors: rt.failures.Load(), BytesIn: rt.bytesIn.Load(), BytesOut: rt.bytesOut.Load()})
 	}
 	sort.Slice(s.Routes, func(i, j int) bool { return s.Routes[i].ID < s.Routes[j].ID })
