@@ -31,20 +31,40 @@ Open `http://127.0.0.1:8080`, enter the admin token. On a server without a local
 
 ### Single Docker image
 
-Build the self-contained image from this repository:
+GitHub Actions builds and smoke-tests the single-container image on native Linux AMD64 and ARM64 runners, then publishes the **tested** images to [GitHub Container Registry](https://github.com/nguyen-vti/db-gateway/pkgs/container/db-gateway) after both succeed.
+
+- Push to any branch: `ghcr.io/nguyen-vti/db-gateway:sha-<full-commit-sha>` (preview).
+- Push to `main`: also publishes `latest`.
+- Push a version tag such as `v0.2.0`: also publishes that exact version tag.
+- Pull requests: test both architectures without publishing images or requesting package-write permission.
+
+Pull the main image once it has been published (the registry selects your architecture automatically; sign in if package access requires it):
 
 ```sh
-docker build -t db-gateway:0.2.0 .
+IMAGE=ghcr.io/nguyen-vti/db-gateway:latest
+docker pull "$IMAGE"
+```
+
+Or build the self-contained image from this repository:
+
+```sh
+IMAGE=db-gateway:0.2.0
+docker build -t "$IMAGE" .
+```
+
+Run the selected image:
+
+```sh
 export DB_GATEWAY_ADMIN_TOKEN=$(openssl rand -hex 32)
 docker run -d --name db-gateway --restart unless-stopped \
   -e DB_GATEWAY_ADMIN_TOKEN -v db-gateway-data:/data \
   -p 127.0.0.1:8080:8080 -p 127.0.0.1:15432:15432 \
   -p 127.0.0.1:16379:16379 -p 127.0.0.1:27017:27017 \
   -p 127.0.0.1:19000:19000 -p 127.0.0.1:18123:18123 \
-  db-gateway:0.2.0
+  "$IMAGE"
 ```
 
-If you have the prebuilt Docker archive, use `docker load -i DB-Gateway-v0.2.0-linux-amd64-image.tar.gz` instead of `docker build`. In the dashboard, listen addresses are container IP/ports (e.g. `0.0.0.0:15432`). The app, UI, SQLite and query collectors run in one container with a scratch runtime, CA bundle and non-root user. No external controller or DB is necessary for gateway metadata. Actual upstream DBs must remain separately reachable.
+If you have the prebuilt Docker archive, use `docker load -i DB-Gateway-v0.2.0-linux-amd64-image.tar.gz` instead of `docker build` and set `IMAGE=db-gateway:0.2.0`. In the dashboard, listen addresses are container IP/ports (e.g. `0.0.0.0:15432`). The app, UI, SQLite and query collectors run in one container with a scratch runtime, CA bundle and non-root user. No external controller or DB is necessary for gateway metadata. Actual upstream DBs must remain separately reachable.
 
 ### Docker Compose
 
