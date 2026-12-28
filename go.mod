@@ -1,4 +1,4 @@
-module db-gateway
+module github.com/nguyen-vti/db-gateway
 
 go 1.27.5
 

@@ -1,9 +1,12 @@
-package main
+package gateway
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nguyen-vti/db-gateway/internal/adapter"
+	"github.com/nguyen-vti/db-gateway/internal/adapters"
+	"github.com/nguyen-vti/db-gateway/internal/analytics"
 	"io"
 	"net"
 	"regexp"
@@ -15,18 +18,7 @@ import (
 	"time"
 )
 
-type Upstream struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Kind        string `json:"kind"`
-	Environment string `json:"environment"`
-	Address     string `json:"address"`
-	Probe       string `json:"probe"`
-	User        string `json:"user,omitempty"`
-	Database    string `json:"database,omitempty"`
-	PasswordEnv string `json:"password_env,omitempty"`
-	TLS         bool   `json:"tls"`
-}
+type Upstream = adapter.Upstream
 type Route struct {
 	ID             string            `json:"id"`
 	Name           string            `json:"name"`
@@ -112,6 +104,7 @@ type Gateway struct {
 	mu      sync.Mutex
 	cfg     config
 	store   *Store
+	Queries *analytics.Manager
 	runtime map[string]*runtimeRoute
 	changed chan struct{}
 	done    chan struct{}
@@ -122,13 +115,7 @@ type Gateway struct {
 var slug = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
 var envKey = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,127}$`)
 
-func validKind(k string) bool {
-	switch k {
-	case "postgresql", "redis", "mongodb", "clickhouse", "clickhouse-http":
-		return true
-	}
-	return false
-}
+func validKind(k string) bool { return adapters.Supports(k) }
 func validateAddr(a string, listen bool) error {
 	h, p, e := net.SplitHostPort(a)
 	if e != nil || h == "" || strings.ContainsAny(h, " \t\r\n/?#@%") {
@@ -240,7 +227,12 @@ func OpenGateway(path string) (*Gateway, error) {
 		s.close()
 		return nil, e
 	}
-	g := &Gateway{store: s, cfg: c, runtime: map[string]*runtimeRoute{}, changed: make(chan struct{}), done: make(chan struct{})}
+	qm, e := analytics.NewManager(s.db)
+	if e != nil {
+		s.close()
+		return nil, e
+	}
+	g := &Gateway{Queries: qm, store: s, cfg: c, runtime: map[string]*runtimeRoute{}, changed: make(chan struct{}), done: make(chan struct{})}
 	for _, u := range c.Upstreams {
 		if e = validateUpstream(u); e != nil {
 			g.Close()
@@ -384,6 +376,7 @@ func (g *Gateway) Close() {
 	g.signal()
 	g.mu.Unlock()
 	g.workers.Wait()
+	g.Queries.Close()
 	g.store.close()
 }
 func (g *Gateway) commit(c config, a Audit) error {
@@ -411,6 +404,9 @@ func (g *Gateway) PutUpstream(u Upstream) error {
 	if g.closed {
 		return errors.New("gateway closed")
 	}
+	if g.Queries.Running(u.ID) {
+		return errors.New("stop query capture before editing upstream")
+	}
 	for _, r := range g.cfg.Routes {
 		for _, id := range r.Targets {
 			if id == u.ID {
@@ -432,6 +428,9 @@ func (g *Gateway) DeleteUpstream(id string) error {
 	defer g.mu.Unlock()
 	if g.closed {
 		return errors.New("gateway closed")
+	}
+	if g.Queries.Running(id) {
+		return errors.New("stop query capture before deleting upstream")
 	}
 	if _, ok := g.cfg.Upstreams[id]; !ok {
 		return errors.New("unknown upstream")
@@ -653,7 +652,7 @@ func (g *Gateway) State() State {
 	s.Audit = g.store.events()
 	return s
 }
-func (g *Gateway) probe(ctx context.Context, id string) error {
+func (g *Gateway) ProbeUpstream(ctx context.Context, id string) error {
 	g.mu.Lock()
 	u, ok := g.cfg.Upstreams[id]
 	g.mu.Unlock()
@@ -661,4 +660,33 @@ func (g *Gateway) probe(ctx context.Context, id string) error {
 		return errors.New("unknown upstream")
 	}
 	return Probe(ctx, u)
+}
+
+func (g *Gateway) StartCapture(id, database string, interval time.Duration) error {
+	g.ops.Lock()
+	defer g.ops.Unlock()
+	g.mu.Lock()
+	u, ok := g.cfg.Upstreams[id]
+	closed := g.closed
+	g.mu.Unlock()
+	if closed || !ok {
+		return errors.New("unknown upstream or gateway closed")
+	}
+	if e := g.Queries.Start(u, database, interval); e != nil {
+		return e
+	}
+	g.store.audit(event("capture.start", id, "native query statistics", "ok"))
+	return nil
+}
+func (g *Gateway) StopCapture(id string) error {
+	g.ops.Lock()
+	defer g.ops.Unlock()
+	if g.closed {
+		return errors.New("gateway closed")
+	}
+	if e := g.Queries.Stop(id); e != nil {
+		return e
+	}
+	g.store.audit(event("capture.stop", id, "native query statistics", "ok"))
+	return nil
 }

@@ -1,14 +1,20 @@
-package main
+package control
 
 import (
+	"github.com/nguyen-vti/db-gateway/internal/gateway"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestAdminAuthAndValidation(t *testing.T) {
-	g, _ := openCore(t)
+	g, e := gateway.OpenGateway(filepath.Join(t.TempDir(), "test.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer g.Close()
 	h := NewHandler(g, "test-secret-token")
 	req := httptest.NewRequest("GET", "/api/state", nil)
 	w := httptest.NewRecorder()

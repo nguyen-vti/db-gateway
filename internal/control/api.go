@@ -1,4 +1,4 @@
-package main
+package control
 
 import (
 	"context"
@@ -6,9 +6,11 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"github.com/nguyen-vti/db-gateway/internal/gateway"
 	"io"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -34,7 +36,7 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) error {
 	}
 	return nil
 }
-func NewHandler(g *Gateway, token string) http.Handler {
+func NewHandler(g *gateway.Gateway, token string) http.Handler {
 	mux := http.NewServeMux()
 	static, _ := fs.Sub(webFS, "web")
 	mux.Handle("/", http.FileServer(http.FS(static)))
@@ -59,7 +61,7 @@ func NewHandler(g *Gateway, token string) http.Handler {
 	}
 	mux.HandleFunc("GET /api/state", auth(func(w http.ResponseWriter, r *http.Request) { respond(w, 200, g.State()) }))
 	mux.HandleFunc("PUT /api/upstreams", auth(func(w http.ResponseWriter, r *http.Request) {
-		var u Upstream
+		var u gateway.Upstream
 		if e := readJSON(w, r, &u); e != nil {
 			finish(w, e)
 			return
@@ -70,10 +72,10 @@ func NewHandler(g *Gateway, token string) http.Handler {
 	mux.HandleFunc("POST /api/upstreams/{id}/probe", auth(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		finish(w, g.probe(ctx, r.PathValue("id")))
+		finish(w, g.ProbeUpstream(ctx, r.PathValue("id")))
 	}))
 	mux.HandleFunc("PUT /api/routes", auth(func(w http.ResponseWriter, r *http.Request) {
-		var route Route
+		var route gateway.Route
 		if e := readJSON(w, r, &route); e != nil {
 			finish(w, e)
 			return
@@ -101,6 +103,53 @@ func NewHandler(g *Gateway, token string) http.Handler {
 		}
 		finish(w, g.Switch(r.Context(), in.Group, in.Environment, time.Duration(in.TimeoutMS)*time.Millisecond, in.Force))
 	}))
+	mux.HandleFunc("GET /api/analytics", auth(func(w http.ResponseWriter, r *http.Request) {
+		hours, limit := 24, 100
+		var e error
+		if raw := r.URL.Query().Get("hours"); raw != "" {
+			hours, e = strconv.Atoi(raw)
+			if e != nil {
+				finish(w, fmt.Errorf("invalid hours"))
+				return
+			}
+		}
+		if raw := r.URL.Query().Get("limit"); raw != "" {
+			limit, e = strconv.Atoi(raw)
+			if e != nil {
+				finish(w, fmt.Errorf("invalid limit"))
+				return
+			}
+		}
+		if hours < 1 || hours > 168 {
+			finish(w, fmt.Errorf("hours must be 1–168"))
+			return
+		}
+		report, e := g.Queries.ReportSorted(r.Context(), r.URL.Query().Get("upstream"), time.Duration(hours)*time.Hour, limit, r.URL.Query().Get("sort"))
+		if e != nil {
+			finish(w, e)
+			return
+		}
+		respond(w, 200, report)
+	}))
+	mux.HandleFunc("POST /api/capture/{id}/start", auth(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Database        string `json:"database"`
+			IntervalSeconds int    `json:"interval_seconds"`
+		}
+		if e := readJSON(w, r, &in); e != nil {
+			finish(w, e)
+			return
+		}
+		if in.IntervalSeconds == 0 {
+			in.IntervalSeconds = 30
+		}
+		if in.IntervalSeconds < 5 || in.IntervalSeconds > 300 {
+			finish(w, fmt.Errorf("capture interval must be 5–300 seconds"))
+			return
+		}
+		finish(w, g.StartCapture(r.PathValue("id"), in.Database, time.Duration(in.IntervalSeconds)*time.Second))
+	}))
+	mux.HandleFunc("POST /api/capture/{id}/stop", auth(func(w http.ResponseWriter, r *http.Request) { finish(w, g.StopCapture(r.PathValue("id"))) }))
 	mux.HandleFunc("GET /metrics", auth(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		for _, v := range g.State().Routes {
