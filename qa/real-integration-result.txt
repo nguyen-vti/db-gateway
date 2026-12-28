@@ -1,0 +1,20 @@
+=== RUN   TestRealDatabases
+    integration_test.go:67: PASS postgresql client pool STG read, protocol preflight/seed
+    integration_test.go:67: PASS redis client pool STG read, protocol preflight/seed
+    integration_test.go:67: PASS mongodb client pool STG read, protocol preflight/seed
+    integration_test.go:67: PASS clickhouse client pool STG read, protocol preflight/seed
+    integration_test.go:67: PASS clickhouse-http client pool STG read, protocol preflight/seed
+    integration_test.go:82: PASS postgresql same endpoint and persistent client PRE read
+    integration_test.go:82: PASS redis same endpoint and persistent client PRE read
+    integration_test.go:82: PASS mongodb same endpoint and persistent client PRE read
+    integration_test.go:82: PASS clickhouse same endpoint and persistent client PRE read
+    integration_test.go:82: PASS clickhouse-http same endpoint and persistent client PRE read
+    integration_test.go:98: PASS postgresql write only reached PRE
+    integration_test.go:98: PASS redis write only reached PRE
+    integration_test.go:98: PASS mongodb write only reached PRE
+    integration_test.go:98: PASS clickhouse write only reached PRE
+    integration_test.go:98: PASS clickhouse-http write only reached PRE
+    integration_test.go:113: PASS 5 real routes STG → PRE → STG using unchanged client objects
+--- PASS: TestRealDatabases (2.41s)
+PASS
+ok  	db-gateway	2.462s

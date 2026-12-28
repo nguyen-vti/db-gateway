@@ -1,0 +1,25 @@
+=== RUN   TestAdminAuthAndValidation
+--- PASS: TestAdminAuthAndValidation (0.03s)
+=== RUN   TestGroupSwitchPersistAndNoMixedRouting
+--- PASS: TestGroupSwitchPersistAndNoMixedRouting (0.20s)
+=== RUN   TestDrainTimeoutDoesNotSwitchAndForceDisconnects
+--- PASS: TestDrainTimeoutDoesNotSwitchAndForceDisconnects (0.18s)
+=== RUN   TestPreflightFailureLeavesEveryRouteUnchanged
+--- PASS: TestPreflightFailureLeavesEveryRouteUnchanged (0.03s)
+=== RUN   TestRouteRejectCrossProtocolAndDuplicateListener
+--- PASS: TestRouteRejectCrossProtocolAndDuplicateListener (0.03s)
+=== RUN   TestExclusiveStore
+--- PASS: TestExclusiveStore (0.03s)
+=== RUN   TestSafeSwitchWaitsForSocketToDrain
+--- PASS: TestSafeSwitchWaitsForSocketToDrain (0.11s)
+=== RUN   TestPersistenceFailureLeavesOldRoute
+--- PASS: TestPersistenceFailureLeavesOldRoute (0.03s)
+=== RUN   TestTargetDiesDuringDrainAborts
+--- PASS: TestTargetDiesDuringDrainAborts (0.04s)
+=== RUN   TestConnectionCapRejectsNewSocketsWithoutInterruptingExisting
+--- PASS: TestConnectionCapRejectsNewSocketsWithoutInterruptingExisting (0.04s)
+=== RUN   TestRealDatabases
+    integration_test.go:21: run opt-in real integration test against disposable fixtures
+--- SKIP: TestRealDatabases (0.00s)
+PASS
+ok  	db-gateway	1.839s

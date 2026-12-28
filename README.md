@@ -1,2 +1,115 @@
-# db-gateway
-Self-hosted database connection gateway with environment switching for PostgreSQL, Redis, MongoDB and ClickHouse.
+# DB Gateway
+
+A self-hosted, protocol-transparent database connection gateway for PostgreSQL, Redis, MongoDB and ClickHouse (native TCP and HTTP). One stable endpoint per service; switch individual groups between DEV/STG/PRE without changing application connection strings or restarting their processes. Native clients still authenticate directly to the destination.
+
+![Dashboard (synthetic demo)](docs/dashboard.png)
+
+![Architecture](docs/architecture.svg)
+
+## Quick start
+
+### Binary
+
+Build from source on your platform with Go 1.27.5 or newer:
+
+```sh
+git clone https://github.com/nguyen-vti/db-gateway.git
+cd db-gateway
+make build
+export DB_GATEWAY_ADMIN_TOKEN=$(openssl rand -hex 32)
+# Keep this value in your password manager; never commit it.
+./bin/db-gateway -listen 127.0.0.1:8080 -db ./gateway.db
+```
+
+Open `http://127.0.0.1:8080`, enter the admin token. On a server without a local browser, use an SSH tunnel or trusted private reverse proxy with HTTPS. Optional `-tls-cert` and `-tls-key` serve HTTPS directly. Do not expose the admin API publicly. The binary refuses to start with a token shorter than 16 characters.
+
+### Docker Compose
+
+```sh
+cp .env.example .env
+# Put a strong random token and any health-probe password env vars in .env.
+chmod 600 .env
+docker compose up -d --build
+```
+
+Compose publishes the admin and example data-plane ports on host loopback. Use `0.0.0.0:<port>` as the route **container** listen address; use `127.0.0.1:<port>` for bare-metal loopback listeners. To expose additional routes, configure additional Compose port mappings in advance. A route switch never requires a Compose restart. External hosts must be reachable from the container; container localhost is not host localhost. The Compose file is provided but not executed in this environment (Docker unavailable). Configuration is persisted in the `db-gateway-data` volume.
+
+## First switch
+
+1. In **Upstreams**, add `orders-stg` and `orders-pre`. Select PostgreSQL; enter host:port, environment `stg`/`pre`, probe user/database and an optional secret environment-variable name. Test both connections. `protocol` is recommended; `tcp` only proves connectivity.
+2. In **Routes**, create `orders`, group `mesx`, listen `127.0.0.1:15432` (container `0.0.0.0:15432`), set `stg` active and map both targets. Connect app to `postgresql://app_user:password@gateway:15432/orders` once. Configure that user's equivalent credentials, access and certificate trust on both actual upstreams.
+3. Add `cache`, `documents`, `analytics` in the same group with matching active environment and different listen ports. The UI only offers target environments available on every route.
+4. Choose **Switch environment** on the group. Safe mode waits for existing TCP sessions to close. If your app retains idle pooled sockets, it will time out and leave old routing unchanged. To force catch-up, explicitly enable force disconnect; app pools need to reconnect. Do not blindly retry writes after a broken connection. A read may be retried according to client policy.
+5. Verify the new route group, connections and audit record. Switching back changes routing only, not data already written elsewhere.
+
+### Ports and protocols
+
+| Client | Example gateway port | Mode |
+|---|---:|---|
+| PostgreSQL | 15432 | Transparent PG wire protocol |
+| Redis | 16379 | Standalone RESP |
+| MongoDB | 27017 | Standalone/direct connection (`directConnection=true` for test replica member only) |
+| ClickHouse native | 19000 | Native TCP |
+| ClickHouse HTTP | 18123 | HTTP-over-TCP; HTTP keep-alive socket remains pinned |
+
+The gateway has no SQL parser and cannot make Redis Cluster/Sentinel redirections, MongoDB replica-set discovery, or cross-environment session state transparent. Do not connect clustered clients expecting this version to hide all upstream node addresses. A PostgreSQL-specific PgBouncer adapter, advanced cluster-aware and TLS termination/credential translation are follow-ups, not included. For transparent TLS, server names/certificates must work for the client endpoint; probe TLS separately verifies the upstream address using system roots. No insecure TLS bypass; DNS names with correct certificates are recommended.
+
+## Switching correctness
+
+- One controller writes the SQLite file; an OS file lock prevents a second process from using the same config. Back up the stopped instance's file. No HA or multi-node control plane yet.
+- Preflight all targets (protocol authentication/PING when enabled). Under one shared admission barrier, stop all new upstream assignments for the group; wait for existing old sessions or force-close them. Pending new sockets wait for up to 30 seconds, then disconnect if not resumed. Recheck all destinations immediately before commit. All route bindings and the success audit are persisted in one SQLite transaction; only then resume traffic. No routing change on failed preflight, drain, or persistence. Force may already have disconnected clients if a later check fails.
+- Existing connections are pinned. A TCP proxy **cannot** know if a query, transaction, cursor, Redis Pub/Sub subscription, or session is actively working. Safe mode therefore waits at socket boundaries, not SQL transaction boundaries; force can interrupt in-flight work. A server can still finish a write it received before a disconnect. No cross-DB transaction, automatic replay, replication or guarantee of zero failed requests. App caches, schema migrations, queues and transaction consistency remain the application's responsibility.
+- Every route has a configurable concurrent socket cap (default 1,024, includes queued admission sockets). Metrics count accepted/rejected, pending, active, dial errors and bytes delivered when sessions end. Client authentication/authorization/rate limits at the database remain essential. Do not accept untrusted network traffic on data-plane ports.
+- Upstream destination identity is immutable while referenced. Create a new target to edit a destination; use group switch, not an in-place active binding update. Delete rejects referenced upstreams and active routes. The UI stores the admin token in tab session storage, never in a database or hard-coded script. Probe passwords live in process env and are never returned by API. All audit events are one administrator identity in this version; no RBAC/multi-user identity.
+
+## API
+
+Authenticate every API/metrics call with `Authorization: Bearer <token>`.
+
+| Method | Endpoint |
+|---|---|
+| GET | `/api/state` (routes, upstreams, recent audit) |
+| PUT | `/api/upstreams` |
+| POST | `/api/upstreams/{id}/probe` |
+| DELETE | `/api/upstreams/{id}` |
+| PUT | `/api/routes` |
+| DELETE | `/api/routes/{id}` |
+| POST | `/api/switch` |
+| GET | `/metrics` (Prometheus text) |
+| GET | `/healthz` (process health, no secrets) |
+
+Example upstream body:
+
+```json
+{"id":"orders-stg","name":"Orders staging","kind":"postgresql","environment":"stg","address":"postgres-stg.internal:5432","probe":"protocol","user":"healthcheck","database":"orders","password_env":"POSTGRES_STG_PASSWORD","tls":true}
+```
+Example route:
+
+```json
+{"id":"orders","name":"Orders","group":"mesx","kind":"postgresql","listen":"127.0.0.1:15432","active":"stg","max_connections":1024,"targets":{"stg":"orders-stg","pre":"orders-pre"}}
+```
+Switch body (safe by default):
+
+```json
+{"group":"mesx","environment":"pre","timeout_ms":15000,"force":false}
+```
+
+## Validation
+
+```sh
+make test
+make race
+make vet
+```
+
+The real integration test is opt-in and **destructive to its own named fixture tables/keys**: never point it at a real project/shared/test database. Make two disposable local databases per protocol, PostgreSQL role `test` with database `postgres`, Redis password provided through `DBGW_REDIS_PASSWORD`, unauthenticated disposable MongoDB, ClickHouse default database/user. Set `DBGW_REAL=1` and address pairs `DBGW_PG_STG`, `DBGW_PG_PRE`, `DBGW_REDIS_STG`, `DBGW_REDIS_PRE`, `DBGW_MONGO_STG`, `DBGW_MONGO_PRE`, `DBGW_CH_STG`, `DBGW_CH_PRE`, `DBGW_CH_HTTP_STG`, `DBGW_CH_HTTP_PRE`. Run `go test -run TestRealDatabases -count=1 -v`. Unconfigured pairs are explicitly skipped. The test uses actual persistent clients and verifies write isolation, using read-only retries during reconnect (never gateway-side replay). See `qa/real-integration-result.txt` for the recorded local run.
+
+Headless Chromium UI smoke test (Linux): `make build; cd qa; npm install; DBGW_BINARY=../bin/db-gateway npm test`. The test spins up isolated TCP echo fixtures, creates a route through UI, switches it and audits the real socket result. No project database or credentials are used. Dashboard is an embedded, dependency-free browser UI rather than a separate React app to keep the deliverable single-binary and offline-friendly. No npm needed to run the gateway itself.
+
+## Libraries
+
+Go standard `net`, `io`, `net/http`, `embed`; `modernc.org/sqlite`; `gofrs/flock`; official/current Go DB client libraries pinned in go.mod/go.sum. No query rewriting or upstream credential impersonation.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

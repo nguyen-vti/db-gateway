@@ -1,0 +1,664 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type Upstream struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	Environment string `json:"environment"`
+	Address     string `json:"address"`
+	Probe       string `json:"probe"`
+	User        string `json:"user,omitempty"`
+	Database    string `json:"database,omitempty"`
+	PasswordEnv string `json:"password_env,omitempty"`
+	TLS         bool   `json:"tls"`
+}
+type Route struct {
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	Kind           string            `json:"kind"`
+	Group          string            `json:"group"`
+	Listen         string            `json:"listen"`
+	Targets        map[string]string `json:"targets"`
+	Active         string            `json:"active"`
+	MaxConnections int               `json:"max_connections"`
+}
+type Audit struct {
+	Timestamp string `json:"timestamp"`
+	Action    string `json:"action"`
+	Subject   string `json:"subject"`
+	Detail    string `json:"detail"`
+	Outcome   string `json:"outcome"`
+}
+type RouteView struct {
+	Route
+	Connections int    `json:"connections"`
+	Pending     int    `json:"pending"`
+	Rejected    uint64 `json:"rejected"`
+	Accepted    uint64 `json:"accepted"`
+	Errors      uint64 `json:"errors"`
+	BytesIn     uint64 `json:"bytes_in"`
+	BytesOut    uint64 `json:"bytes_out"`
+	Paused      bool   `json:"paused"`
+}
+type State struct {
+	Upstreams []Upstream  `json:"upstreams"`
+	Routes    []RouteView `json:"routes"`
+	Audit     []Audit     `json:"audit"`
+	Version   int64       `json:"version"`
+}
+type config struct {
+	Upstreams map[string]Upstream `json:"upstreams"`
+	Routes    map[string]Route    `json:"routes"`
+	Version   int64               `json:"version"`
+}
+type runtimeRoute struct {
+	route                                 Route
+	listener                              net.Listener
+	sessions                              map[*session]struct{}
+	paused, closed                        bool
+	inflight                              int
+	rejected                              atomic.Uint64
+	accepted, failures, bytesIn, bytesOut atomic.Uint64
+}
+type session struct {
+	client, backend net.Conn
+	mu              sync.Mutex
+	ctx             context.Context
+	cancel          context.CancelFunc
+	closed          bool
+}
+
+func (s *session) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	s.cancel()
+	s.client.Close()
+	if s.backend != nil {
+		s.backend.Close()
+	}
+}
+func (s *session) attach(c net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		c.Close()
+		return false
+	}
+	s.backend = c
+	return true
+}
+
+type Gateway struct {
+	ops     sync.Mutex
+	mu      sync.Mutex
+	cfg     config
+	store   *Store
+	runtime map[string]*runtimeRoute
+	changed chan struct{}
+	done    chan struct{}
+	closed  bool
+	workers sync.WaitGroup
+}
+
+var slug = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
+var envKey = regexp.MustCompile(`^[A-Z_][A-Z0-9_]{0,127}$`)
+
+func validKind(k string) bool {
+	switch k {
+	case "postgresql", "redis", "mongodb", "clickhouse", "clickhouse-http":
+		return true
+	}
+	return false
+}
+func validateAddr(a string, listen bool) error {
+	h, p, e := net.SplitHostPort(a)
+	if e != nil || h == "" || strings.ContainsAny(h, " \t\r\n/?#@%") {
+		return fmt.Errorf("address must be host:port (IPv6 in brackets)")
+	}
+	n, e := strconv.Atoi(p)
+	if e != nil || n < 1 || n > 65535 {
+		return errors.New("invalid port")
+	}
+	if listen && net.ParseIP(h) == nil {
+		return errors.New("listen must use explicit IP address")
+	}
+	return nil
+}
+func validateUpstream(u Upstream) error {
+	if !slug.MatchString(u.ID) || !slug.MatchString(u.Environment) || !validKind(u.Kind) || len(u.Name) == 0 || len(u.Name) > 120 {
+		return errors.New("invalid upstream ID, name, kind or environment")
+	}
+	if e := validateAddr(u.Address, false); e != nil {
+		return e
+	}
+	if u.Probe != "tcp" && u.Probe != "protocol" {
+		return errors.New("probe must be protocol or tcp")
+	}
+	if u.PasswordEnv != "" && !envKey.MatchString(u.PasswordEnv) {
+		return errors.New("invalid password environment variable")
+	}
+	if len(u.User) > 100 || len(u.Database) > 100 {
+		return errors.New("user/database too long")
+	}
+	return nil
+}
+func limit(r Route) int {
+	if r.MaxConnections == 0 {
+		return 1024
+	}
+	return r.MaxConnections
+}
+func validateRoute(c config, r Route) error {
+	if limit(r) < 1 || limit(r) > 100000 {
+		return errors.New("max_connections must be between 1 and 100000")
+	}
+	if !slug.MatchString(r.ID) || !slug.MatchString(r.Group) || !validKind(r.Kind) || r.Name == "" || len(r.Name) > 120 {
+		return errors.New("invalid route ID, name, group or kind")
+	}
+	if err := validateAddr(r.Listen, true); err != nil {
+		return err
+	}
+	if len(r.Targets) == 0 || r.Targets[r.Active] == "" {
+		return errors.New("active environment must have an upstream")
+	}
+	for env, id := range r.Targets {
+		u, ok := c.Upstreams[id]
+		if !ok || u.Kind != r.Kind || u.Environment != env {
+			return errors.New("target missing or environment/protocol mismatch")
+		}
+		if u.Address == r.Listen {
+			return errors.New("route cannot target itself")
+		}
+	}
+	for id, other := range c.Routes {
+		if id == r.ID {
+			continue
+		}
+		if other.Listen == r.Listen {
+			return errors.New("duplicate listen address")
+		}
+		if other.Group == r.Group && other.Active != r.Active {
+			return errors.New("routes in group must share active environment")
+		}
+		for _, target := range other.Targets {
+			if c.Upstreams[target].Address == r.Listen {
+				return errors.New("upstream cannot target a gateway listener")
+			}
+		}
+		for _, target := range r.Targets {
+			if c.Upstreams[target].Address == other.Listen {
+				return errors.New("upstream cannot target a gateway listener")
+			}
+		}
+	}
+	return nil
+}
+func clone(c config) config {
+	out := config{Upstreams: map[string]Upstream{}, Routes: map[string]Route{}, Version: c.Version}
+	for k, v := range c.Upstreams {
+		out.Upstreams[k] = v
+	}
+	for k, v := range c.Routes {
+		v.Targets = cloneTargets(v.Targets)
+		out.Routes[k] = v
+	}
+	return out
+}
+func cloneTargets(m map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+func OpenGateway(path string) (*Gateway, error) {
+	s, e := OpenStore(path)
+	if e != nil {
+		return nil, e
+	}
+	c, e := s.load()
+	if e != nil {
+		s.close()
+		return nil, e
+	}
+	g := &Gateway{store: s, cfg: c, runtime: map[string]*runtimeRoute{}, changed: make(chan struct{}), done: make(chan struct{})}
+	for _, u := range c.Upstreams {
+		if e = validateUpstream(u); e != nil {
+			g.Close()
+			return nil, e
+		}
+	}
+	for _, r := range c.Routes {
+		if e = validateRoute(c, r); e != nil {
+			g.Close()
+			return nil, e
+		}
+		l, err := net.Listen("tcp", r.Listen)
+		if err != nil {
+			g.Close()
+			return nil, fmt.Errorf("listen %s: %w", r.ID, err)
+		}
+		rt := &runtimeRoute{route: r, listener: l, sessions: map[*session]struct{}{}}
+		g.runtime[r.ID] = rt
+	}
+	for _, rt := range g.runtime {
+		g.start(rt)
+	}
+	return g, nil
+}
+func (g *Gateway) signal() { close(g.changed); g.changed = make(chan struct{}) }
+func (g *Gateway) start(rt *runtimeRoute) {
+	g.workers.Add(1)
+	go func() {
+		defer g.workers.Done()
+		for {
+			c, e := rt.listener.Accept()
+			if e != nil {
+				return
+			}
+			g.mu.Lock()
+			if g.closed || rt.closed || rt.inflight >= limit(rt.route) {
+				rt.rejected.Add(1)
+				g.mu.Unlock()
+				c.Close()
+				continue
+			}
+			rt.inflight++
+			g.mu.Unlock()
+			g.workers.Add(1)
+			go func() {
+				defer g.workers.Done()
+				defer func() { g.mu.Lock(); rt.inflight--; g.signal(); g.mu.Unlock() }()
+				g.forward(rt, c)
+			}()
+		}
+	}()
+}
+func (g *Gateway) forward(rt *runtimeRoute, c net.Conn) {
+	defer c.Close()
+	var s *session
+	var u Upstream
+	deadline := time.NewTimer(30 * time.Second)
+	defer deadline.Stop()
+	for {
+		g.mu.Lock()
+		if g.closed || rt.closed {
+			g.mu.Unlock()
+			return
+		}
+		if !rt.paused {
+			ctx, cancel := context.WithCancel(context.Background())
+			s = &session{client: c, ctx: ctx, cancel: cancel}
+			rt.sessions[s] = struct{}{}
+			u = g.cfg.Upstreams[rt.route.Targets[rt.route.Active]]
+			rt.accepted.Add(1)
+			g.mu.Unlock()
+			break
+		}
+		wait := g.changed
+		g.mu.Unlock()
+		select {
+		case <-wait:
+		case <-g.done:
+			return
+		case <-deadline.C:
+			return
+		}
+	}
+	defer func() { s.close(); g.mu.Lock(); delete(rt.sessions, s); g.signal(); g.mu.Unlock() }()
+	dialer := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	b, e := dialer.DialContext(s.ctx, "tcp", u.Address)
+	if e != nil {
+		if s.ctx.Err() == nil {
+			rt.failures.Add(1)
+		}
+		return
+	}
+	if !s.attach(b) {
+		return
+	}
+	type result struct {
+		n   int64
+		err error
+		out bool
+	}
+	ch := make(chan result, 2)
+	copyOne := func(dst, src net.Conn, out bool) {
+		n, e := io.Copy(dst, src)
+		if tcp, ok := dst.(*net.TCPConn); ok {
+			tcp.CloseWrite()
+		}
+		ch <- result{n, e, out}
+	}
+	go copyOne(b, c, false)
+	go copyOne(c, b, true)
+	first := <-ch
+	if first.err != nil {
+		s.close()
+	}
+	second := <-ch
+	for _, x := range []result{first, second} {
+		if x.out {
+			rt.bytesOut.Add(uint64(x.n))
+		} else {
+			rt.bytesIn.Add(uint64(x.n))
+		}
+	}
+}
+func (g *Gateway) Close() {
+	g.ops.Lock()
+	defer g.ops.Unlock()
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return
+	}
+	g.closed = true
+	close(g.done)
+	for _, rt := range g.runtime {
+		rt.closed = true
+		rt.listener.Close()
+		for s := range rt.sessions {
+			s.close()
+		}
+	}
+	g.signal()
+	g.mu.Unlock()
+	g.workers.Wait()
+	g.store.close()
+}
+func (g *Gateway) commit(c config, a Audit) error {
+	c.Version = g.cfg.Version + 1
+	if e := g.store.save(c, a); e != nil {
+		return e
+	}
+	g.cfg = c
+	return nil
+}
+func event(action, id, detail, outcome string) Audit {
+	return Audit{time.Now().UTC().Format(time.RFC3339Nano), action, id, detail, outcome}
+}
+func (g *Gateway) PutUpstream(u Upstream) error {
+	if u.Probe == "" {
+		u.Probe = "protocol"
+	}
+	if e := validateUpstream(u); e != nil {
+		return e
+	}
+	g.ops.Lock()
+	defer g.ops.Unlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return errors.New("gateway closed")
+	}
+	for _, r := range g.cfg.Routes {
+		for _, id := range r.Targets {
+			if id == u.ID {
+				old := g.cfg.Upstreams[id]
+				if old.Kind != u.Kind || old.Environment != u.Environment || old.Address != u.Address {
+					return errors.New("referenced upstream destination is immutable; create a new upstream")
+				}
+			}
+		}
+	}
+	c := clone(g.cfg)
+	c.Upstreams[u.ID] = u
+	return g.commit(c, event("upstream.save", u.ID, u.Environment, "ok"))
+}
+func (g *Gateway) DeleteUpstream(id string) error {
+	g.ops.Lock()
+	defer g.ops.Unlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return errors.New("gateway closed")
+	}
+	if _, ok := g.cfg.Upstreams[id]; !ok {
+		return errors.New("unknown upstream")
+	}
+	for _, r := range g.cfg.Routes {
+		for _, t := range r.Targets {
+			if t == id {
+				return errors.New("upstream is in use")
+			}
+		}
+	}
+	c := clone(g.cfg)
+	delete(c.Upstreams, id)
+	return g.commit(c, event("upstream.delete", id, "", "ok"))
+}
+func (g *Gateway) PutRoute(r Route) error {
+	g.ops.Lock()
+	defer g.ops.Unlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return errors.New("gateway closed")
+	}
+	if e := validateRoute(g.cfg, r); e != nil {
+		return e
+	}
+	r.Targets = cloneTargets(r.Targets)
+	c := clone(g.cfg)
+	c.Routes[r.ID] = r
+	if rt, ok := g.runtime[r.ID]; ok {
+		old := rt.route
+		if old.Active != r.Active || old.Targets[old.Active] != r.Targets[r.Active] || old.Kind != r.Kind || old.Listen != r.Listen || old.Group != r.Group {
+			return errors.New("active destination, protocol, group and listener cannot be changed in-place; use switch or create a new route")
+		}
+		if e := g.commit(c, event("route.save", r.ID, r.Group, "ok")); e != nil {
+			return e
+		}
+		rt.route = r
+		return nil
+	}
+	l, e := net.Listen("tcp", r.Listen)
+	if e != nil {
+		return fmt.Errorf("cannot bind listener: %w", e)
+	}
+	if e = g.commit(c, event("route.create", r.ID, r.Group, "ok")); e != nil {
+		l.Close()
+		return e
+	}
+	rt := &runtimeRoute{route: r, listener: l, sessions: map[*session]struct{}{}}
+	g.runtime[r.ID] = rt
+	g.start(rt)
+	return nil
+}
+func (g *Gateway) DeleteRoute(id string) error {
+	g.ops.Lock()
+	defer g.ops.Unlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return errors.New("gateway closed")
+	}
+	rt, ok := g.runtime[id]
+	if !ok {
+		return errors.New("unknown route")
+	}
+	if rt.inflight > 0 {
+		return errors.New("route has active connections")
+	}
+	c := clone(g.cfg)
+	delete(c.Routes, id)
+	if e := g.commit(c, event("route.delete", id, "", "ok")); e != nil {
+		return e
+	}
+	rt.closed = true
+	rt.listener.Close()
+	delete(g.runtime, id)
+	g.signal()
+	return nil
+}
+func (g *Gateway) Switch(ctx context.Context, group, env string, timeout time.Duration, force bool) (err error) {
+	if timeout < 10*time.Millisecond || timeout > 2*time.Minute {
+		return errors.New("timeout must be 10ms to 120s")
+	}
+	g.ops.Lock()
+	defer g.ops.Unlock()
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return errors.New("gateway closed")
+	}
+	var routes []*runtimeRoute
+	var targets []Upstream
+	var from string
+	for _, rt := range g.runtime {
+		if rt.route.Group != group {
+			continue
+		}
+		from = rt.route.Active
+		if id, ok := rt.route.Targets[env]; ok {
+			routes = append(routes, rt)
+			targets = append(targets, g.cfg.Upstreams[id])
+		} else {
+			g.mu.Unlock()
+			return errors.New("not every group route has target environment")
+		}
+	}
+	g.mu.Unlock()
+	if len(routes) == 0 {
+		return errors.New("unknown group")
+	}
+	if from == env {
+		return nil
+	}
+	detail := from + " → " + env
+	defer func() {
+		if err != nil {
+			g.store.audit(event("group.switch", group, detail+": "+err.Error(), "failed"))
+		}
+	}()
+	preCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for _, u := range targets {
+		if e := Probe(preCtx, u); e != nil {
+			return fmt.Errorf("preflight %s: %w", u.ID, e)
+		}
+	}
+	g.mu.Lock()
+	for _, rt := range routes {
+		rt.paused = true
+		if force {
+			for s := range rt.sessions {
+				s.close()
+			}
+		}
+	}
+	g.signal()
+	defer func() {
+		g.mu.Lock()
+		for _, rt := range routes {
+			rt.paused = false
+		}
+		g.signal()
+		g.mu.Unlock()
+	}()
+	end := time.NewTimer(timeout)
+	defer end.Stop()
+	for {
+		active := 0
+		for _, rt := range routes {
+			active += len(rt.sessions)
+		}
+		if active == 0 {
+			break
+		}
+		wait := g.changed
+		g.mu.Unlock()
+		select {
+		case <-wait:
+		case <-end.C:
+			return errors.New("drain timeout; active bindings unchanged")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		g.mu.Lock()
+	}
+	if ctx.Err() != nil {
+		g.mu.Unlock()
+		return ctx.Err()
+	}
+	// Target availability can change while existing clients drain. Recheck every
+	// destination before the atomic commit; all group listeners remain paused.
+	g.mu.Unlock()
+	checkCtx, checkCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer checkCancel()
+	for _, u := range targets {
+		if e := Probe(checkCtx, u); e != nil {
+			return fmt.Errorf("pre-commit %s: %w", u.ID, e)
+		}
+	}
+	g.mu.Lock()
+	if ctx.Err() != nil {
+		g.mu.Unlock()
+		return ctx.Err()
+	}
+	next := clone(g.cfg)
+	for _, rt := range routes {
+		r := next.Routes[rt.route.ID]
+		r.Active = env
+		next.Routes[r.ID] = r
+	}
+	if force {
+		detail += " (force disconnect)"
+	}
+	if e := g.commit(next, event("group.switch", group, detail, "ok")); e != nil {
+		g.mu.Unlock()
+		return e
+	}
+	for _, rt := range routes {
+		rt.route = next.Routes[rt.route.ID]
+	}
+	g.mu.Unlock()
+	return nil
+}
+func (g *Gateway) State() State {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s := State{Version: g.cfg.Version, Upstreams: []Upstream{}, Routes: []RouteView{}, Audit: []Audit{}}
+	for _, u := range g.cfg.Upstreams {
+		s.Upstreams = append(s.Upstreams, u)
+	}
+	sort.Slice(s.Upstreams, func(i, j int) bool { return s.Upstreams[i].ID < s.Upstreams[j].ID })
+	for _, rt := range g.runtime {
+		r := rt.route
+		r.MaxConnections = limit(r)
+		r.Targets = cloneTargets(r.Targets)
+		s.Routes = append(s.Routes, RouteView{Route: r, Connections: len(rt.sessions), Pending: rt.inflight - len(rt.sessions), Rejected: rt.rejected.Load(), Paused: rt.paused, Accepted: rt.accepted.Load(), Errors: rt.failures.Load(), BytesIn: rt.bytesIn.Load(), BytesOut: rt.bytesOut.Load()})
+	}
+	sort.Slice(s.Routes, func(i, j int) bool { return s.Routes[i].ID < s.Routes[j].ID })
+	s.Audit = g.store.events()
+	return s
+}
+func (g *Gateway) probe(ctx context.Context, id string) error {
+	g.mu.Lock()
+	u, ok := g.cfg.Upstreams[id]
+	g.mu.Unlock()
+	if !ok {
+		return errors.New("unknown upstream")
+	}
+	return Probe(ctx, u)
+}

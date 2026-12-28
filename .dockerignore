@@ -1,0 +1,7 @@
+.git
+.env
+*.db
+*.db-*
+*.db.lock
+bin
+qa/node_modules

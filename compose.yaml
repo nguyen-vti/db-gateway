@@ -1,0 +1,24 @@
+services:
+  gateway:
+    build: .
+    restart: unless-stopped
+    environment:
+      DB_GATEWAY_ADMIN_TOKEN: ${DB_GATEWAY_ADMIN_TOKEN:?Generate a random admin token in .env}
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:15432:15432"
+      - "127.0.0.1:16379:16379"
+      - "127.0.0.1:27017:27017"
+      - "127.0.0.1:19000:19000"
+      - "127.0.0.1:18123:18123"
+    volumes:
+      - db-gateway-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp]
+volumes:
+  db-gateway-data:
