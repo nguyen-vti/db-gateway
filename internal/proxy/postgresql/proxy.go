@@ -220,7 +220,7 @@ func authenticate(c *Client, user string, v proxy.Verifier) error {
 // Connect authenticates service, resolves a logical database, authenticates an
 // independent backend session, then returns its raw connection and release hook.
 // Do not call with a password resolved from untrusted client input.
-func (p *Proxy) Connect(ctx context.Context, c *Client, user string, v proxy.Verifier, m proxy.Mapping, u adapter.Upstream) (net.Conn, func(), error) {
+func (p *Proxy) Connect(ctx context.Context, c *Client, user string, v proxy.Verifier, m proxy.Mapping, u adapter.Upstream, readOnly bool) (net.Conn, func(), error) {
 	_ = c.Conn.SetDeadline(time.Now().Add(startupTimeout))
 	// Authenticate before disclosing database mapping.
 	if e := authenticate(c, user, v); e != nil {
@@ -248,6 +248,9 @@ func (p *Proxy) Connect(ctx context.Context, c *Client, user string, v proxy.Ver
 	cfg.Fallbacks = nil
 	cfg.TLSConfig = tlsCfg
 	cfg.RuntimeParams = map[string]string{"client_encoding": "UTF8"}
+	if readOnly {
+		cfg.RuntimeParams["default_transaction_read_only"] = "on"
+	}
 	if app := c.startup.Parameters["application_name"]; app != "" {
 		cfg.RuntimeParams["application_name"] = app
 	}

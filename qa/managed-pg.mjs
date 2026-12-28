@@ -31,7 +31,12 @@ try {
   await admin.query(`CREATE ROLE backend_${env} LOGIN PASSWORD '${backendPassword[env]}'`);
   await admin.query(`CREATE DATABASE app_${env}_users OWNER backend_${env}`);
  }
+ const roPassword=randomBytes(24).toString('hex');
+ await admin.query("CREATE ROLE backend_stg_readonly LOGIN PASSWORD '"+roPassword+"'");
  await admin.end();
+ // Seed the fixture table through the writable *disposable* backend account.
+ const owner=new drivers[1][1].Client({host:'127.0.0.1',port:pgPort,user:'backend_stg',password:backendPassword.stg,database:'app_stg_users'});
+ await owner.connect();try{await owner.query('CREATE TABLE fixture_probe(id integer primary key,v text)');await owner.query('GRANT SELECT ON fixture_probe TO backend_stg_readonly')}finally{await owner.end()}
  const tlsCert=process.env.DBGW_PG_FRONT_TLS_CERT,tlsKey=process.env.DBGW_PG_FRONT_TLS_KEY;
  const env={...process.env,DB_GATEWAY_ADMIN_TOKEN:token,DB_GATEWAY_SECRET_KEY:randomBytes(32).toString('base64'),DB_GATEWAY_EXPERIMENTAL_MANAGED:'1'};
  if(tlsCert){env.DB_GATEWAY_MANAGED_TLS_CERT=tlsCert;env.DB_GATEWAY_MANAGED_TLS_KEY=tlsKey}
@@ -56,6 +61,23 @@ try {
  async function bad(driver,opts,code){
   const c=new driver.Client({...options,...opts});try{await assert.rejects(c.connect(),e=>e.code===code)}finally{await c.end().catch(()=>{});await idle()}
  }
+ const policyURL='/api/routes/pg/write-policy';
+ function policy(allow,confirmation=''){return request('POST',policyURL,{environment:'stg',allow_write:allow,confirmation})}
+ assert.equal((await request('GET','/api/state')).routes[0].read_only.stg,true);
+ for(const [name,driver] of drivers){
+  const c=new driver.Client(options);await c.connect();
+  try{
+   assert.equal((await c.query('show default_transaction_read_only')).rows[0].default_transaction_read_only,'on');
+   assert.equal((await c.query('select count(*)::int n from fixture_probe')).rows[0].n,0);
+   await assert.rejects(c.query("insert into fixture_probe values(99,'denied')"),e=>e.code==='25006');
+   await assert.rejects(c.query('create table guard_denied(id int)'),e=>e.code==='25006');
+   const denied=await fetch(base+policyURL,{method:'POST',headers:authHeaders,body:JSON.stringify({environment:'stg',allow_write:true,confirmation:'ENABLE WRITE pg stg'})});assert.equal(denied.status,400,'active socket policy change accepted');
+  }finally{await c.end();await idle()}
+  console.log('PASS',name,'STG default read-only rejected writes/DDL with actual writable backend');
+ }
+ const unconfirmed=await fetch(base+policyURL,{method:'POST',headers:authHeaders,body:JSON.stringify({environment:'stg',allow_write:true,confirmation:'wrong'})});assert.equal(unconfirmed.status,400);
+ await policy(true,'ENABLE WRITE pg stg');
+ const opened=await request('GET','/api/state');assert.equal(opened.routes[0].read_only.stg,false);assert(opened.audit.some(a=>a.action==='managed.write_policy'&&a.detail.includes('stg')&&a.detail.includes('read-write')));
  for(const [i,[name,driver]] of drivers.entries()){
   await bad(driver,{password:'bad-password'},'28P01');
   await bad(driver,{user:'different'},'28P01');
@@ -63,6 +85,7 @@ try {
   const c=new driver.Client(options);await c.connect();
   try {
    if(tlsCert)assert.equal(c.connection.stream.encrypted,true);
+   assert.equal((await c.query('show default_transaction_read_only')).rows[0].default_transaction_read_only,'off');
    const who=await c.query('select current_database() db,current_user usr');
    assert.deepEqual(who.rows[0],{db:'app_stg_users',usr:'backend_stg'});
    assert.equal((await c.query('select $1::integer + $2::integer n',[19,23])).rows[0].n,42);
@@ -93,4 +116,19 @@ try {
   const c=new driver.Client(options);await c.connect();try{assert.deepEqual((await c.query('select current_database() db, current_user usr')).rows[0],{db:'app_pre_users',usr:'backend_pre'});}finally{await c.end();await idle()}
  }
  console.log('PASS same logical database and gateway account, unchanged DSN after STG -> PRE switch (clients reconnected; service process remains)');
+ // A backend least-privilege role remains read-only even if a client turns off the PG session default.
+ await policy(false);
+ await request('PUT','/api/upstreams',{id:'stg',name:'stg',kind:'postgresql',environment:'stg',address:endpoint,probe:'protocol',user:'backend_stg_readonly',database:'app_stg_users',password:roPassword});
+ await request('POST','/api/switch',{group:'fixture',environment:'stg',timeout_ms:5000,force:false});
+ for(const [name,driver] of drivers){
+  const c=new driver.Client(options);await c.connect();try{
+   assert.equal((await c.query('select current_user usr')).rows[0].usr,'backend_stg_readonly');
+   assert.equal((await c.query('show default_transaction_read_only')).rows[0].default_transaction_read_only,'on');
+   await c.query('SET default_transaction_read_only=off');
+   await assert.rejects(c.query("INSERT INTO fixture_probe VALUES(101,'forbidden')"),e=>e.code==='42501');
+   assert.equal((await c.query('SELECT count(*)::int n FROM fixture_probe')).rows[0].n,0);
+  }finally{await c.end();await idle()}
+  console.log('PASS',name,'restricted backend role blocks writes even when session read-only default is disabled');
+ }
+ assert((await request('GET','/api/state')).audit.some(a=>a.action==='managed.write_policy'&&a.detail.includes('read-only')));
 }finally{await admin.end().catch(()=>{});if(gateway&&gateway.exitCode===null&&gateway.signalCode===null){gateway.kill('SIGTERM');await new Promise(ok=>gateway.once('exit',ok));}await rm(temp,{recursive:true,force:true})}

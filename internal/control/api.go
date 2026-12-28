@@ -88,6 +88,22 @@ func NewHandler(g *gateway.Gateway, token string) http.Handler {
 		}
 		finish(w, g.PutRouteWithPassword(in.Route, in.Password))
 	}))
+	mux.HandleFunc("POST /api/routes/{id}/write-policy", auth(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Environment  string `json:"environment"`
+			AllowWrite   *bool  `json:"allow_write"`
+			Confirmation string `json:"confirmation"`
+		}
+		if e := readJSON(w, r, &in); e != nil {
+			finish(w, e)
+			return
+		}
+		if in.AllowWrite == nil {
+			finish(w, fmt.Errorf("allow_write required"))
+			return
+		}
+		finish(w, g.SetWritePolicy(r.PathValue("id"), in.Environment, *in.AllowWrite, in.Confirmation))
+	}))
 	mux.HandleFunc("DELETE /api/routes/{id}", auth(func(w http.ResponseWriter, r *http.Request) { finish(w, g.DeleteRoute(r.PathValue("id"))) }))
 	mux.HandleFunc("POST /api/switch", auth(func(w http.ResponseWriter, r *http.Request) {
 		var in struct {

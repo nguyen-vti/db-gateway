@@ -44,14 +44,15 @@ type Audit struct {
 }
 type RouteView struct {
 	Route
-	Connections int    `json:"connections"`
-	Pending     int    `json:"pending"`
-	Rejected    uint64 `json:"rejected"`
-	Accepted    uint64 `json:"accepted"`
-	Errors      uint64 `json:"errors"`
-	BytesIn     uint64 `json:"bytes_in"`
-	BytesOut    uint64 `json:"bytes_out"`
-	Paused      bool   `json:"paused"`
+	Connections int             `json:"connections"`
+	Pending     int             `json:"pending"`
+	Rejected    uint64          `json:"rejected"`
+	Accepted    uint64          `json:"accepted"`
+	Errors      uint64          `json:"errors"`
+	BytesIn     uint64          `json:"bytes_in"`
+	BytesOut    uint64          `json:"bytes_out"`
+	Paused      bool            `json:"paused"`
+	ReadOnly    map[string]bool `json:"read_only,omitempty"`
 }
 type State struct {
 	Upstreams []Upstream  `json:"upstreams"`
@@ -60,11 +61,12 @@ type State struct {
 	Version   int64       `json:"version"`
 }
 type config struct {
-	Upstreams       map[string]Upstream `json:"upstreams"`
-	Routes          map[string]Route    `json:"routes"`
-	Version         int64               `json:"version"`
-	UpstreamSecrets map[string]string   `json:"upstream_secrets,omitempty"`
-	RouteSecrets    map[string]string   `json:"route_secrets,omitempty"`
+	Upstreams       map[string]Upstream        `json:"upstreams"`
+	Routes          map[string]Route           `json:"routes"`
+	Version         int64                      `json:"version"`
+	UpstreamSecrets map[string]string          `json:"upstream_secrets,omitempty"`
+	RouteSecrets    map[string]string          `json:"route_secrets,omitempty"`
+	RouteReadOnly   map[string]map[string]bool `json:"route_read_only,omitempty"`
 }
 type runtimeRoute struct {
 	route                                 Route
@@ -238,7 +240,13 @@ func validateRoute(c config, r Route) error {
 	return nil
 }
 func clone(c config) config {
-	out := config{Upstreams: map[string]Upstream{}, Routes: map[string]Route{}, Version: c.Version, UpstreamSecrets: map[string]string{}, RouteSecrets: map[string]string{}}
+	out := config{Upstreams: map[string]Upstream{}, Routes: map[string]Route{}, Version: c.Version, UpstreamSecrets: map[string]string{}, RouteSecrets: map[string]string{}, RouteReadOnly: map[string]map[string]bool{}}
+	for id, envs := range c.RouteReadOnly {
+		out.RouteReadOnly[id] = map[string]bool{}
+		for env, ro := range envs {
+			out.RouteReadOnly[id][env] = ro
+		}
+	}
 	for k, v := range c.RouteSecrets {
 		out.RouteSecrets[k] = v
 	}
@@ -296,6 +304,19 @@ func OpenGateway(path string) (*Gateway, error) {
 		if e = validateUpstream(u); e != nil {
 			g.Close()
 			return nil, e
+		}
+	}
+	for id, envs := range c.RouteReadOnly {
+		r, ok := c.Routes[id]
+		if !ok || mode(r) != proxy.Managed {
+			g.Close()
+			return nil, errors.New("invalid managed write policy association")
+		}
+		for env := range envs {
+			if _, ok := r.Targets[env]; !ok {
+				g.Close()
+				return nil, errors.New("invalid managed write policy environment")
+			}
 		}
 	}
 	for id := range c.RouteSecrets {
@@ -393,6 +414,7 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 
 	}
 	var route Route
+	var ro bool
 	var verifier proxy.Verifier
 	var resolveErr error
 	var s *session
@@ -410,6 +432,7 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 			s = &session{client: c, ctx: ctx, cancel: cancel}
 			rt.sessions[s] = struct{}{}
 			route = cloneRoute(rt.route)
+			ro = readOnly(g.cfg, route, route.Active)
 			u = g.cfg.Upstreams[route.Targets[route.Active]]
 			if rt.pg != nil || rt.mongo != nil {
 				u, resolveErr = g.resolveUpstream(u)
@@ -439,7 +462,7 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 		}
 		counter := &countedConn{Conn: c}
 		defer func() { rt.bytesIn.Add(counter.in); rt.bytesOut.Add(counter.out) }()
-		if e := rt.mongo.Serve(s.ctx, counter, route.Managed.GatewayUser, verifier, route.Managed.Mappings[route.Active], u, s.attach); e != nil && s.ctx.Err() == nil {
+		if e := rt.mongo.Serve(s.ctx, counter, route.Managed.GatewayUser, verifier, route.Managed.Mappings[route.Active], u, ro, s.attach); e != nil && s.ctx.Err() == nil {
 			rt.failures.Add(1)
 		}
 		return
@@ -452,7 +475,7 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 			return
 		}
 		var release func()
-		b, release, e = rt.pg.Connect(s.ctx, front, route.Managed.GatewayUser, verifier, route.Managed.Mappings[route.Active], u)
+		b, release, e = rt.pg.Connect(s.ctx, front, route.Managed.GatewayUser, verifier, route.Managed.Mappings[route.Active], u, ro)
 		if release != nil {
 			defer release()
 		}
@@ -644,11 +667,18 @@ func (g *Gateway) PutRouteWithPassword(r Route, password *string) error {
 	c.Routes[r.ID] = r
 	if rt, ok := g.runtime[r.ID]; ok {
 		old := rt.route
+		if mode(old) == proxy.Managed && rt.inflight > 0 {
+			return errors.New("close active and pending connections before editing a managed route")
+		}
+		preservePolicies(&c, old, r)
 		if mode(old) != mode(r) || old.Active != r.Active || old.Targets[old.Active] != r.Targets[r.Active] || old.Kind != r.Kind || old.Listen != r.Listen || old.Group != r.Group {
 			return errors.New("active destination, protocol, group and listener cannot be changed in-place; use switch or create a new route")
 		}
 		if e := g.commit(c, event("route.save", r.ID, r.Group, "ok")); e != nil {
 			return e
+		}
+		if rt.mongo != nil {
+			rt.mongo.ForgetReadTransactions("")
 		}
 		rt.route = r
 		return nil
@@ -684,6 +714,7 @@ func (g *Gateway) DeleteRoute(id string) error {
 	c := clone(g.cfg)
 	delete(c.Routes, id)
 	delete(c.RouteSecrets, id)
+	delete(c.RouteReadOnly, id)
 	if e := g.commit(c, event("route.delete", id, "", "ok")); e != nil {
 		return e
 	}
@@ -838,7 +869,7 @@ func (g *Gateway) State() State {
 			_, r.Managed.PasswordStored = g.cfg.RouteSecrets[r.ID]
 		}
 		r.MaxConnections = limit(r)
-		s.Routes = append(s.Routes, RouteView{Route: r, Connections: len(rt.sessions), Pending: rt.inflight - len(rt.sessions), Rejected: rt.rejected.Load(), Paused: rt.paused, Accepted: rt.accepted.Load(), Errors: rt.failures.Load(), BytesIn: rt.bytesIn.Load(), BytesOut: rt.bytesOut.Load()})
+		s.Routes = append(s.Routes, RouteView{Route: r, ReadOnly: visiblePolicy(g.cfg, r), Connections: len(rt.sessions), Pending: rt.inflight - len(rt.sessions), Rejected: rt.rejected.Load(), Paused: rt.paused, Accepted: rt.accepted.Load(), Errors: rt.failures.Load(), BytesIn: rt.bytesIn.Load(), BytesOut: rt.bytesOut.Load()})
 	}
 	sort.Slice(s.Routes, func(i, j int) bool { return s.Routes[i].ID < s.Routes[j].ID })
 	s.Audit = g.store.events()
