@@ -78,6 +78,68 @@ jobs:
           fi
           node qa/managed-pg.mjs
 
+  managed-mongo:
+    name: MongoDB managed integration (${{ matrix.transport }})
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: [plain, tls]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: make build
+      - run: npm ci --prefix qa/managed-mongo --no-audit --no-fund
+      - name: Start fresh authenticated replica set
+        run: |
+          FIXTURE_KEY=$(openssl rand -base64 64)
+          docker run -d --name dbgw-mongo-fixture -p 127.0.0.1::27017 \
+            -e "FIXTURE_KEY=$FIXTURE_KEY" mongo:7 bash -ec '
+            printf "%s" "$FIXTURE_KEY" >/tmp/rs.key
+            chown mongodb:mongodb /tmp/rs.key
+            chmod 400 /tmp/rs.key
+            exec docker-entrypoint.sh mongod --replSet fixtureRS --keyFile /tmp/rs.key --bind_ip_all'
+          for i in $(seq 1 60); do
+            if docker exec dbgw-mongo-fixture mongosh --quiet --eval 'quit(db.adminCommand({ping:1}).ok===1?0:1)' >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec dbgw-mongo-fixture mongosh --quiet --eval 'rs.initiate({_id:"fixtureRS",members:[{_id:0,host:"127.0.0.1:27017"}]})'
+          for i in $(seq 1 60); do
+            if docker exec dbgw-mongo-fixture mongosh --quiet --eval 'quit(db.hello().isWritablePrimary?0:1)' >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec dbgw-mongo-fixture mongosh --quiet --eval 'db.getSiblingDB("admin").createUser({user:"fixture_admin",pwd:"disposable-ci-mongo-fixture",roles:[{role:"root",db:"admin"}],mechanisms:["SCRAM-SHA-256"]})'
+          echo "DBGW_MANAGED_MONGO_ADDR=$(docker port dbgw-mongo-fixture 27017/tcp)" >> "$GITHUB_ENV"
+      - name: Exercise exact Node MongoDB 4.1.4, 5.9.2 and 6.21.0
+        env:
+          DBGW_MANAGED_MONGO_REAL: '1'
+          DBGW_MANAGED_MONGO_BOOTSTRAPPED: '1'
+          DBGW_MANAGED_MONGO_ADMIN_PASSWORD: disposable-ci-mongo-fixture
+          TRANSPORT: ${{ matrix.transport }}
+        run: |
+          export DBGW_MONGO_NODE_MODULES="$PWD/qa/managed-mongo"
+          export DBGW_BINARY="$PWD/bin/db-gateway"
+          if [[ "$TRANSPORT" == tls ]]; then
+            export DBGW_MONGO_FRONT_TLS_CERT="$RUNNER_TEMP/gw.crt"
+            export DBGW_MONGO_FRONT_TLS_KEY="$RUNNER_TEMP/gw.key"
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+              -keyout "$DBGW_MONGO_FRONT_TLS_KEY" -out "$DBGW_MONGO_FRONT_TLS_CERT" \
+              -subj /CN=localhost -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' >/dev/null 2>&1
+          fi
+          node qa/managed-mongo.mjs
+      - name: Remove disposable replica set
+        if: always()
+        run: |
+          docker logs dbgw-mongo-fixture --tail 30 || true
+          docker rm -f dbgw-mongo-fixture || true
+
   image:
     name: Docker build + smoke (${{ matrix.arch }})
     needs: checks
@@ -123,7 +185,7 @@ jobs:
     name: Publish multi-arch image to GHCR
     # Never grant registry write access to a pull_request build.
     if: github.event_name == 'push'
-    needs: [image, managed-pg]
+    needs: [image, managed-pg, managed-mongo]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
