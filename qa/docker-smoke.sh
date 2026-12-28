@@ -8,7 +8,7 @@ token=$(openssl rand -hex 32)
 name="dbgw-smoke-$(openssl rand -hex 8)"
 volume="$name-data"
 cleanup() {
-  docker logs "$name" 2>/dev/null || true
+  docker logs "$name" || true
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker volume rm "$volume" >/dev/null 2>&1 || true
 }
@@ -24,7 +24,9 @@ wait_health() {
     fi
     sleep 1
   done
-  echo "Gateway did not become healthy" >&2
+  echo "Gateway did not become healthy at $base" >&2
+  docker inspect --format '{{.State.Status}} exit={{.State.ExitCode}} error={{.State.Error}}' "$name" >&2 || true
+  docker port "$name" 8080/tcp >&2 || true
   return 1
 }
 auth=(-H "Authorization: Bearer $token")
@@ -38,7 +40,10 @@ curl -fsS "$base/app.js" >/dev/null
 curl -fsS "${auth[@]}" -H 'Content-Type: application/json' -X PUT "$base/api/upstreams" \
   -d '{"id":"ci-fixture","name":"CI fixture","kind":"redis","environment":"stg","address":"127.0.0.1:16379","probe":"tcp"}' | jq -e '.ok'
 docker restart "$name" >/dev/null
-# Docker preserves the published port on restart.
+# A dynamically published host port can change when Docker restarts.
+previous_base="$base"
+base="http://$(docker port "$name" 8080/tcp)"
+printf 'Gateway endpoint after restart: %s -> %s\n' "$previous_base" "$base"
 wait_health
 curl -fsS "${auth[@]}" "$base/api/state" | jq -e '.upstreams | any(.id == "ci-fixture")'
 echo "Docker smoke passed ($arch): non-root image, health, auth, UI, analytics, persistent SQLite."
