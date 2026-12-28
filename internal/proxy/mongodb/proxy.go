@@ -20,6 +20,7 @@ import (
 type Proxy struct {
 	tlsConfig *tls.Config
 	readTx    readTxTracker
+	drain     drainTracker
 }
 
 func New(tlsConfig *tls.Config) *Proxy {
@@ -211,10 +212,21 @@ func (p *Proxy) Serve(ctx context.Context, raw net.Conn, user string, v proxy.Ve
 				continue
 			}
 		}
+		op, e := p.drain.admit(u.ID, cmd, physical, f.Doc)
+		if e != nil {
+			if txStarted {
+				p.readTx.finish(tx)
+			}
+			if e = response(c, f, errorDoc(13, "gateway draining or unknown transaction/cursor")); e != nil {
+				return e
+			}
+			continue
+		}
 		// Forward one full uncompressed message and its correlated response, preserving
 		// BSON types, document sequence payloads, lsid, txnNumber and write concern.
 		_ = upstream.SetDeadline(time.Now().Add(120 * time.Second))
 		if e = writeFrame(upstream, f); e != nil {
+			p.drain.complete(op, u.ID, cmd, nil, false)
 			if txStarted {
 				p.readTx.finish(tx)
 			}
@@ -222,12 +234,14 @@ func (p *Proxy) Serve(ctx context.Context, raw net.Conn, user string, v proxy.Ve
 		}
 		r, e := readFrame(upstream)
 		if e != nil {
+			p.drain.complete(op, u.ID, cmd, nil, false)
 			if txStarted {
 				p.readTx.finish(tx)
 			}
 			return e
 		}
 		if r.Op != opMsg || r.Flags != 0 || r.ResponseTo != f.ID || len(r.Sequences) != 0 {
+			p.drain.complete(op, u.ID, cmd, nil, false)
 			if txStarted {
 				p.readTx.finish(tx)
 			}
@@ -240,12 +254,16 @@ func (p *Proxy) Serve(ctx context.Context, raw net.Conn, user string, v proxy.Ve
 		if readOnly && ((txStarted && !okDoc(r.Doc)) || (cmd == "commitTransaction" && okDoc(r.Doc)) || cmd == "abortTransaction") {
 			p.readTx.finish(tx)
 		}
+		physicalResponse := r.Doc
 		r.Doc, e = rewriteResponse(r.Doc, cmd, logical, physical, m)
 		if e != nil {
+			p.drain.complete(op, u.ID, cmd, physicalResponse, true)
 			return e
 		}
 		if e = writeFrame(c, r); e != nil {
+			p.drain.complete(op, u.ID, cmd, physicalResponse, true)
 			return e
 		}
+		p.drain.complete(op, u.ID, cmd, physicalResponse, true)
 	}
 }

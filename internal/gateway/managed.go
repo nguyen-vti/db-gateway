@@ -128,3 +128,8 @@ func (c *countedConn) Write(b []byte) (int, error) {
 	c.out += uint64(n)
 	return n, e
 }
+
+// managedBusy is called with the gateway mutex held.
+func (rt *runtimeRoute) managedBusy() bool {
+	return rt.pgUncertain || (rt.mongo != nil && rt.mongo.DrainBusy())
+}

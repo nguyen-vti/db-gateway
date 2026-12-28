@@ -44,15 +44,17 @@ type Audit struct {
 }
 type RouteView struct {
 	Route
-	Connections int             `json:"connections"`
-	Pending     int             `json:"pending"`
-	Rejected    uint64          `json:"rejected"`
-	Accepted    uint64          `json:"accepted"`
-	Errors      uint64          `json:"errors"`
-	BytesIn     uint64          `json:"bytes_in"`
-	BytesOut    uint64          `json:"bytes_out"`
-	Paused      bool            `json:"paused"`
-	ReadOnly    map[string]bool `json:"read_only,omitempty"`
+	Connections      int             `json:"connections"`
+	Pending          int             `json:"pending"`
+	Rejected         uint64          `json:"rejected"`
+	Accepted         uint64          `json:"accepted"`
+	Errors           uint64          `json:"errors"`
+	BytesIn          uint64          `json:"bytes_in"`
+	BytesOut         uint64          `json:"bytes_out"`
+	Paused           bool            `json:"paused"`
+	ManagedWork      bool            `json:"managed_work,omitempty"`
+	UncertainOutcome bool            `json:"uncertain_outcome,omitempty"`
+	ReadOnly         map[string]bool `json:"read_only,omitempty"`
 }
 type State struct {
 	Upstreams []Upstream  `json:"upstreams"`
@@ -69,16 +71,16 @@ type config struct {
 	RouteReadOnly   map[string]map[string]bool `json:"route_read_only,omitempty"`
 }
 type runtimeRoute struct {
-	route                                 Route
-	pg                                    *postgresql.Proxy
-	mongo                                 *mongodb.Proxy
-	handshakes                            map[net.Conn]struct{}
-	listener                              net.Listener
-	sessions                              map[*session]struct{}
-	paused, closed                        bool
-	inflight                              int
-	rejected                              atomic.Uint64
-	accepted, failures, bytesIn, bytesOut atomic.Uint64
+	route                                   Route
+	pg                                      *postgresql.Proxy
+	mongo                                   *mongodb.Proxy
+	handshakes                              map[net.Conn]struct{}
+	listener                                net.Listener
+	sessions                                map[*session]struct{}
+	paused, closed, forceDrain, pgUncertain bool
+	inflight                                int
+	rejected                                atomic.Uint64
+	accepted, failures, bytesIn, bytesOut   atomic.Uint64
 }
 type session struct {
 	client, backend net.Conn
@@ -86,6 +88,7 @@ type session struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	closed          bool
+	pgDrain         *postgresql.DrainSession
 }
 
 func (s *session) close() {
@@ -418,6 +421,7 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 	var verifier proxy.Verifier
 	var resolveErr error
 	var s *session
+	var unregisterMongo func()
 	var u Upstream
 	deadline := time.NewTimer(30 * time.Second)
 	defer deadline.Stop()
@@ -427,10 +431,16 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 			g.mu.Unlock()
 			return
 		}
-		if !rt.paused {
+		if !rt.paused || (rt.mongo != nil && !rt.forceDrain && rt.mongo.DrainBusy()) {
 			ctx, cancel := context.WithCancel(context.Background())
 			s = &session{client: c, ctx: ctx, cancel: cancel}
 			rt.sessions[s] = struct{}{}
+			if rt.pg != nil {
+				s.pgDrain = postgresql.NewDrainSession(s.close)
+			}
+			if rt.mongo != nil {
+				unregisterMongo = rt.mongo.RegisterDrainSession(s.close)
+			}
 			route = cloneRoute(rt.route)
 			ro = readOnly(g.cfg, route, route.Active)
 			u = g.cfg.Upstreams[route.Targets[route.Active]]
@@ -454,7 +464,19 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 			return
 		}
 	}
-	defer func() { s.close(); g.mu.Lock(); delete(rt.sessions, s); g.signal(); g.mu.Unlock() }()
+	defer func() {
+		s.close()
+		if unregisterMongo != nil {
+			unregisterMongo()
+		}
+		g.mu.Lock()
+		delete(rt.sessions, s)
+		if s.pgDrain != nil && s.pgDrain.UnknownOutcome() {
+			rt.pgUncertain = true
+		}
+		g.signal()
+		g.mu.Unlock()
+	}()
 	if rt.mongo != nil {
 		if resolveErr != nil {
 			rt.failures.Add(1)
@@ -493,6 +515,9 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 	if !s.attach(b) {
 		return
 	}
+	if s.pgDrain != nil {
+		s.pgDrain.Ready()
+	}
 	type result struct {
 		n   int64
 		err error
@@ -500,7 +525,13 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 	}
 	ch := make(chan result, 2)
 	copyOne := func(dst, src net.Conn, out bool) {
-		n, e := io.Copy(dst, src)
+		var n int64
+		var e error
+		if s.pgDrain != nil {
+			n, e = s.pgDrain.Relay(dst, src, !out)
+		} else {
+			n, e = io.Copy(dst, src)
+		}
 		if tcp, ok := dst.(*net.TCPConn); ok {
 			tcp.CloseWrite()
 		}
@@ -587,6 +618,9 @@ func (g *Gateway) PutUpstreamWithPassword(u Upstream, password *string) error {
 		for _, id := range r.Targets {
 			if id == u.ID {
 				old := g.cfg.Upstreams[id]
+				if rt := g.runtime[r.ID]; rt != nil && r.Active != "" && r.Targets[r.Active] == u.ID && mode(r) == proxy.Managed && (rt.inflight > 0 || rt.managedBusy()) {
+					return errors.New("close active and pending connections and resolve managed work before editing active upstream")
+				}
 				if old.Kind != u.Kind || old.Environment != u.Environment || old.Address != u.Address {
 					return errors.New("referenced upstream destination is immutable; create a new upstream")
 				}
@@ -667,7 +701,7 @@ func (g *Gateway) PutRouteWithPassword(r Route, password *string) error {
 	c.Routes[r.ID] = r
 	if rt, ok := g.runtime[r.ID]; ok {
 		old := rt.route
-		if mode(old) == proxy.Managed && rt.inflight > 0 {
+		if mode(old) == proxy.Managed && (rt.inflight > 0 || rt.managedBusy()) {
 			return errors.New("close active and pending connections before editing a managed route")
 		}
 		preservePolicies(&c, old, r)
@@ -708,8 +742,8 @@ func (g *Gateway) DeleteRoute(id string) error {
 	if !ok {
 		return errors.New("unknown route")
 	}
-	if rt.inflight > 0 {
-		return errors.New("route has active connections")
+	if rt.inflight > 0 || rt.managedBusy() {
+		return errors.New("route has active connections or unresolved managed work")
 	}
 	c := clone(g.cfg)
 	delete(c.Routes, id)
@@ -779,6 +813,17 @@ func (g *Gateway) Switch(ctx context.Context, group, env string, timeout time.Du
 	g.mu.Lock()
 	for _, rt := range routes {
 		rt.paused = true
+		rt.forceDrain = force
+		if !force {
+			if rt.mongo != nil {
+				rt.mongo.Drain(true, false)
+			}
+			for s := range rt.sessions {
+				if s.pgDrain != nil {
+					s.pgDrain.Drain(true)
+				}
+			}
+		}
 		if force {
 			for s := range rt.sessions {
 				s.close()
@@ -790,6 +835,15 @@ func (g *Gateway) Switch(ctx context.Context, group, env string, timeout time.Du
 		g.mu.Lock()
 		for _, rt := range routes {
 			rt.paused = false
+			rt.forceDrain = false
+			if rt.mongo != nil {
+				rt.mongo.Drain(false, false)
+			}
+			for s := range rt.sessions {
+				if s.pgDrain != nil {
+					s.pgDrain.Drain(false)
+				}
+			}
 		}
 		g.signal()
 		g.mu.Unlock()
@@ -800,6 +854,9 @@ func (g *Gateway) Switch(ctx context.Context, group, env string, timeout time.Du
 		active := 0
 		for _, rt := range routes {
 			active += len(rt.sessions)
+			if !force && rt.managedBusy() {
+				active++
+			}
 		}
 		if active == 0 {
 			break
@@ -814,6 +871,15 @@ func (g *Gateway) Switch(ctx context.Context, group, env string, timeout time.Du
 			return ctx.Err()
 		}
 		g.mu.Lock()
+	}
+	if force {
+		for _, rt := range routes {
+			rt.pgUncertain = false
+			if rt.mongo != nil {
+				rt.mongo.Drain(false, true)
+				rt.mongo.ForgetReadTransactions("")
+			}
+		}
 	}
 	if ctx.Err() != nil {
 		g.mu.Unlock()
@@ -849,6 +915,9 @@ func (g *Gateway) Switch(ctx context.Context, group, env string, timeout time.Du
 	}
 	for _, rt := range routes {
 		rt.route = next.Routes[rt.route.ID]
+		if rt.mongo != nil {
+			rt.mongo.ForgetReadTransactions("")
+		}
 	}
 	g.mu.Unlock()
 	return nil
@@ -869,7 +938,7 @@ func (g *Gateway) State() State {
 			_, r.Managed.PasswordStored = g.cfg.RouteSecrets[r.ID]
 		}
 		r.MaxConnections = limit(r)
-		s.Routes = append(s.Routes, RouteView{Route: r, ReadOnly: visiblePolicy(g.cfg, r), Connections: len(rt.sessions), Pending: rt.inflight - len(rt.sessions), Rejected: rt.rejected.Load(), Paused: rt.paused, Accepted: rt.accepted.Load(), Errors: rt.failures.Load(), BytesIn: rt.bytesIn.Load(), BytesOut: rt.bytesOut.Load()})
+		s.Routes = append(s.Routes, RouteView{Route: r, ReadOnly: visiblePolicy(g.cfg, r), Connections: len(rt.sessions), Pending: rt.inflight - len(rt.sessions), Rejected: rt.rejected.Load(), Paused: rt.paused, ManagedWork: rt.managedBusy(), UncertainOutcome: rt.pgUncertain || (rt.mongo != nil && rt.mongo.Uncertain()), Accepted: rt.accepted.Load(), Errors: rt.failures.Load(), BytesIn: rt.bytesIn.Load(), BytesOut: rt.bytesOut.Load()})
 	}
 	sort.Slice(s.Routes, func(i, j int) bool { return s.Routes[i].ID < s.Routes[j].ID })
 	s.Audit = g.store.events()

@@ -104,6 +104,39 @@ try{
  await request('POST','/api/switch',{group:'fixture',environment:'pre',timeout_ms:5000,force:false});
  for(const [name,driver] of drivers){const c=new driver.MongoClient(uri(),opts);await c.connect();try{assert.equal((await c.db('app_prod_users').collection('fixture_items').findOne()).marker,'pre');assert.equal((await c.db('app_prod_exception').collection('fixture_items').findOne()).marker,'legacy-pre');assert.equal(await c.db('app_prod_users').collection('fixture_items').countDocuments({test:name}),0)}finally{await c.close();await idle()}}
  console.log('PASS unchanged logical DB and service account after STG -> PRE switch, environment isolation');
+ // Preserve pooled client, existing cursor and transaction across drain.
+ async function switchingTo(environment,timeout_ms=3000){return fetch(base+'/api/switch',{method:'POST',headers,body:JSON.stringify({group:'fixture',environment,timeout_ms,force:false})})}
+ async function waitPaused(){for(let i=0;i<100;i++){if((await request('GET','/api/state')).routes[0].paused)return;await sleep(10)}throw new Error('not paused')}
+ for(const [name,driver] of drivers){
+  const c=new driver.MongoClient(uri(),opts);await c.connect();
+  try{
+   const col=c.db('app_prod_users').collection('fixture_items');
+   assert.equal((await col.findOne()).marker,'pre');
+   const idleSwitch=await switchingTo('stg',1000);assert.equal(idleSwitch.status,200,await idleSwitch.text());await sleep(100);
+   // Drivers may need a fresh read after stale pooled sockets close;
+   // no writes are replayed by the gateway.
+   async function current(){for(let i=0;i<5;i++){try{return await col.findOne({marker:{$exists:true}})}catch(e){if(i===4)throw e;await sleep(100)}}}
+   assert.equal((await current()).marker,'stg');
+   const cursor=col.find({test:name},{batchSize:2}).sort({n:1});assert.equal((await cursor.next()).n,0);
+   const timeout=await switchingTo('pre',150);assert.equal(timeout.status,400);assert.equal((await request('GET','/api/state')).routes[0].active,'stg');
+   const sw=switchingTo('pre');await waitPaused();await assert.rejects(col.findOne({marker:'stg'}),e=>e.code===13);const rest=await cursor.toArray();assert.equal(rest.length,7);
+   const done=await sw;assert.equal(done.status,200,await done.text());await sleep(100);assert.equal((await current()).marker,'pre');
+   const session=c.startSession();try{
+    session.startTransaction();assert.equal((await col.findOne({marker:'pre'},{session})).marker,'pre');await col.insertOne({drainCommit:name},{session});
+    const timeout=await switchingTo('stg',150);assert.equal(timeout.status,400);
+    const sw=switchingTo('stg');await waitPaused();assert.equal((await col.findOne({marker:'pre'},{session})).marker,'pre');await session.commitTransaction();
+    const done=await sw;assert.equal(done.status,200,await done.text());
+   }finally{await session.endSession()}
+   await sleep(100);assert.equal((await current()).marker,'stg');
+   assert.equal(await admin.db('app_pre_users').collection('fixture_items').countDocuments({drainCommit:name}),1);
+   assert.equal(await admin.db('app_stg_users').collection('fixture_items').countDocuments({drainCommit:name}),0);
+   await admin.db('app_pre_users').collection('fixture_items').deleteOne({drainCommit:name});
+   const killed=col.find({test:name},{batchSize:2});await killed.next();
+   const lastSwitch=switchingTo('pre');await waitPaused();await killed.close();const last=await lastSwitch;assert.equal(last.status,200,await last.text());
+
+  }finally{await c.close();await idle()}
+  console.log('PASS',name,'same client idle switch, cursor drain, transaction drain, timeout keeps old environment');
+ }
  // The fixture backend can additionally enforce a real read-only role.
  const roPassword=randomBytes(24).toString('hex');await admin.db('admin').command({createUser:'backend_stg_readonly',pwd:roPassword,roles:[{role:'read',db:'app_stg_users'},{role:'read',db:'legacy_stg'}],mechanisms:['SCRAM-SHA-256']});
  await request('PUT','/api/upstreams',{...upstreamStg,user:'backend_stg_readonly',password:roPassword});
