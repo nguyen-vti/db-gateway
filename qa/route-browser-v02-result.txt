@@ -1,0 +1,1 @@
+PASS Chromium: login, create two upstreams, probe, create route, group switch STG→PRE→STG→PRE (5 routes), verify fixture traffic and audit, mobile layout

@@ -4,6 +4,12 @@ A self-hosted, protocol-transparent database connection gateway for PostgreSQL, 
 
 ![Dashboard (synthetic demo)](docs/dashboard.png)
 
+## Query Analytics (opt-in)
+
+![Query Analytics (synthetic fixture)](docs/analytics.png)
+
+Capture database-native statistics to prioritize slow or frequent query patterns. See [Query capture](docs/query-analytics.md) for supported sources, required DB settings, retention and privacy limitations. See [module layout](docs/modules.md) to add another database adapter.
+
 ![Architecture](docs/architecture.svg)
 
 ## Quick start
@@ -22,6 +28,43 @@ export DB_GATEWAY_ADMIN_TOKEN=$(openssl rand -hex 32)
 ```
 
 Open `http://127.0.0.1:8080`, enter the admin token. On a server without a local browser, use an SSH tunnel or trusted private reverse proxy with HTTPS. Optional `-tls-cert` and `-tls-key` serve HTTPS directly. Do not expose the admin API publicly. The binary refuses to start with a token shorter than 16 characters.
+
+### Single Docker image
+
+GitHub Actions builds and smoke-tests the single-container image on native Linux AMD64 and ARM64 runners, then publishes the **tested** images to [GitHub Container Registry](https://github.com/nguyen-vti/db-gateway/pkgs/container/db-gateway) after both succeed.
+
+- Push to any branch: `ghcr.io/nguyen-vti/db-gateway:sha-<full-commit-sha>` (preview).
+- Push to `main`: also publishes `latest`.
+- Push a version tag such as `v0.2.0`: also publishes that exact version tag.
+- Pull requests: test both architectures without publishing images or requesting package-write permission.
+
+Pull the main image once it has been published (the registry selects your architecture automatically; sign in if package access requires it):
+
+```sh
+IMAGE=ghcr.io/nguyen-vti/db-gateway:latest
+docker pull "$IMAGE"
+```
+
+Or build the self-contained image from this repository:
+
+```sh
+IMAGE=db-gateway:0.2.0
+docker build -t "$IMAGE" .
+```
+
+Run the selected image:
+
+```sh
+export DB_GATEWAY_ADMIN_TOKEN=$(openssl rand -hex 32)
+docker run -d --name db-gateway --restart unless-stopped \
+  -e DB_GATEWAY_ADMIN_TOKEN -v db-gateway-data:/data \
+  -p 127.0.0.1:8080:8080 -p 127.0.0.1:15432:15432 \
+  -p 127.0.0.1:16379:16379 -p 127.0.0.1:27017:27017 \
+  -p 127.0.0.1:19000:19000 -p 127.0.0.1:18123:18123 \
+  "$IMAGE"
+```
+
+If you have the prebuilt Docker archive, use `docker load -i DB-Gateway-v0.2.0-linux-amd64-image.tar.gz` instead of `docker build` and set `IMAGE=db-gateway:0.2.0`. In the dashboard, listen addresses are container IP/ports (e.g. `0.0.0.0:15432`). The app, UI, SQLite and query collectors run in one container with a scratch runtime, CA bundle and non-root user. No external controller or DB is necessary for gateway metadata. Actual upstream DBs must remain separately reachable.
 
 ### Docker Compose
 
@@ -75,6 +118,9 @@ Authenticate every API/metrics call with `Authorization: Bearer <token>`.
 | PUT | `/api/routes` |
 | DELETE | `/api/routes/{id}` |
 | POST | `/api/switch` |
+| GET | `/api/analytics?upstream=&hours=24&sort=total&limit=100` |
+| POST | `/api/capture/{id}/start` (`database`, `interval_seconds`) |
+| POST | `/api/capture/{id}/stop` |
 | GET | `/metrics` (Prometheus text) |
 | GET | `/healthz` (process health, no secrets) |
 
@@ -102,7 +148,7 @@ make race
 make vet
 ```
 
-The real integration test is opt-in and **destructive to its own named fixture tables/keys**: never point it at a real project/shared/test database. Make two disposable local databases per protocol, PostgreSQL role `test` with database `postgres`, Redis password provided through `DBGW_REDIS_PASSWORD`, unauthenticated disposable MongoDB, ClickHouse default database/user. Set `DBGW_REAL=1` and address pairs `DBGW_PG_STG`, `DBGW_PG_PRE`, `DBGW_REDIS_STG`, `DBGW_REDIS_PRE`, `DBGW_MONGO_STG`, `DBGW_MONGO_PRE`, `DBGW_CH_STG`, `DBGW_CH_PRE`, `DBGW_CH_HTTP_STG`, `DBGW_CH_HTTP_PRE`. Run `go test -run TestRealDatabases -count=1 -v`. Unconfigured pairs are explicitly skipped. The test uses actual persistent clients and verifies write isolation, using read-only retries during reconnect (never gateway-side replay). See `qa/real-integration-result.txt` for the recorded local run.
+The real integration test is opt-in and **destructive to its own named fixture tables/keys**: never point it at a real project/shared/test database. Make two disposable local databases per protocol, PostgreSQL role `test` with database `postgres`, Redis password provided through `DBGW_REDIS_PASSWORD`, unauthenticated disposable MongoDB, ClickHouse default database/user. Set `DBGW_REAL=1` and address pairs `DBGW_PG_STG`, `DBGW_PG_PRE`, `DBGW_REDIS_STG`, `DBGW_REDIS_PRE`, `DBGW_MONGO_STG`, `DBGW_MONGO_PRE`, `DBGW_CH_STG`, `DBGW_CH_PRE`, `DBGW_CH_HTTP_STG`, `DBGW_CH_HTTP_PRE`. Run `go test -run TestRealDatabases -count=1 -v ./internal/gateway`. Unconfigured pairs are explicitly skipped. The test uses actual persistent clients and verifies write isolation, using read-only retries during reconnect (never gateway-side replay). See `qa/real-integration-result.txt` for the recorded local run.
 
 Headless Chromium UI smoke test (Linux): `make build; cd qa; npm install; DBGW_BINARY=../bin/db-gateway npm test`. The test spins up isolated TCP echo fixtures, creates a route through UI, switches it and audits the real socket result. No project database or credentials are used. Dashboard is an embedded, dependency-free browser UI rather than a separate React app to keep the deliverable single-binary and offline-friendly. No npm needed to run the gateway itself.
 

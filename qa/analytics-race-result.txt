@@ -1,0 +1,54 @@
+?   	github.com/nguyen-vti/db-gateway/cmd/db-gateway	[no test files]
+=== RUN   TestSQLShapeRedactsValuesCommentsAndQuotedIdentifiers
+--- PASS: TestSQLShapeRedactsValuesCommentsAndQuotedIdentifiers (0.00s)
+=== RUN   TestSQLShapeFailsClosedForUtilityAndUnterminated
+--- PASS: TestSQLShapeFailsClosedForUtilityAndUnterminated (0.00s)
+=== RUN   TestRedisShapeNeverIncludesArgumentsOrUnknownCommand
+--- PASS: TestRedisShapeNeverIncludesArgumentsOrUnknownCommand (0.00s)
+PASS
+ok  	github.com/nguyen-vti/db-gateway/internal/adapter	1.046s
+?   	github.com/nguyen-vti/db-gateway/internal/adapters	[no test files]
+?   	github.com/nguyen-vti/db-gateway/internal/adapters/clickhouse	[no test files]
+?   	github.com/nguyen-vti/db-gateway/internal/adapters/mongodb	[no test files]
+?   	github.com/nguyen-vti/db-gateway/internal/adapters/postgresql	[no test files]
+?   	github.com/nguyen-vti/db-gateway/internal/adapters/redis	[no test files]
+=== RUN   TestCumulativeBaselineDeltaAndReset
+--- PASS: TestCumulativeBaselineDeltaAndReset (0.00s)
+=== RUN   TestEventBaselineAndOverlapDedup
+--- PASS: TestEventBaselineAndOverlapDedup (0.00s)
+=== RUN   TestPersistenceAndWeightedAnalytics
+--- PASS: TestPersistenceAndWeightedAnalytics (0.10s)
+=== RUN   TestCaptureDoesNotRunUntilStarted
+--- PASS: TestCaptureDoesNotRunUntilStarted (0.06s)
+PASS
+ok  	github.com/nguyen-vti/db-gateway/internal/analytics	1.217s
+=== RUN   TestAdminAuthAndValidation
+--- PASS: TestAdminAuthAndValidation (0.10s)
+PASS
+ok  	github.com/nguyen-vti/db-gateway/internal/control	1.135s
+=== RUN   TestRealAnalytics
+    analytics_integration_test.go:22: opt-in disposable real capture fixtures
+--- SKIP: TestRealAnalytics (0.00s)
+=== RUN   TestGroupSwitchPersistAndNoMixedRouting
+--- PASS: TestGroupSwitchPersistAndNoMixedRouting (0.98s)
+=== RUN   TestDrainTimeoutDoesNotSwitchAndForceDisconnects
+--- PASS: TestDrainTimeoutDoesNotSwitchAndForceDisconnects (0.42s)
+=== RUN   TestPreflightFailureLeavesEveryRouteUnchanged
+--- PASS: TestPreflightFailureLeavesEveryRouteUnchanged (0.08s)
+=== RUN   TestRouteRejectCrossProtocolAndDuplicateListener
+--- PASS: TestRouteRejectCrossProtocolAndDuplicateListener (0.07s)
+=== RUN   TestExclusiveStore
+--- PASS: TestExclusiveStore (0.04s)
+=== RUN   TestSafeSwitchWaitsForSocketToDrain
+--- PASS: TestSafeSwitchWaitsForSocketToDrain (0.11s)
+=== RUN   TestPersistenceFailureLeavesOldRoute
+--- PASS: TestPersistenceFailureLeavesOldRoute (0.05s)
+=== RUN   TestTargetDiesDuringDrainAborts
+--- PASS: TestTargetDiesDuringDrainAborts (0.05s)
+=== RUN   TestConnectionCapRejectsNewSocketsWithoutInterruptingExisting
+--- PASS: TestConnectionCapRejectsNewSocketsWithoutInterruptingExisting (0.06s)
+=== RUN   TestRealDatabases
+    integration_test.go:21: run opt-in real integration test against disposable fixtures
+--- SKIP: TestRealDatabases (0.00s)
+PASS
+ok  	github.com/nguyen-vti/db-gateway/internal/gateway	2.928s

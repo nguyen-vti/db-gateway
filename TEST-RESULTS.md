@@ -7,3 +7,12 @@
 - Docker Compose supplied, not run because Docker is unavailable in the test environment.
 
 Raw evidence: `qa/race-result.txt`, `qa/vet-result.txt`, `qa/real-integration-result.txt`, `qa/browser-smoke-result.txt`.
+
+## v0.2.0 — adapter modules, Query Analytics, single image
+
+- Go race suite: 17 automated tests pass, 2 opt-in real DB tests skip by default; go vet passes. Existing 10 gateway/control cases remain covered after relocation. Added SQL/Redis redaction, cumulative baseline/reset, event dedupe, weighted aggregate and default-off capture tests.
+- Real disposable fixtures: PostgreSQL 17.12 with pg_stat_statements, Redis 8.0.2 with SLOWLOG, MongoDB 7.0.16 with test-only profiler, ClickHouse 26.8.78.4 query_log (native and HTTP). All five collector paths captured actual normalized patterns; synthetic key/value marker not present in analytics. Existing 8-DB STG/PRE/STG test still passes with the same client pools and PRE-only writes.
+- Chromium: routing regression pass; real Redis analytics UI authenticated, start/baseline, capture 4 GET + 1 SET, sorting, secret redaction, stop, mobile overflow test all pass. Screenshot in docs/analytics.png uses synthetic data.
+- Dockerfile builds one scratch runtime container from Go source. The daemonless `tools/build-image.py` also generated Linux AMD64 Docker-loadable image archive, validated by go-containerregistry crane 0.22.1 (all content digests), and manually verified exact tested binary, public CA bundle, entrypoint, non-root 65532:65532 and /data volume ownership. Docker daemon not available here; `docker load/run` on a host remains unverified. No credentials or test database included.
+
+Raw evidence: `qa/analytics-race-result.txt`, `qa/real-analytics-v02-result.txt`, `qa/analytics-browser-result.txt`, `qa/route-browser-v02-result.txt`.

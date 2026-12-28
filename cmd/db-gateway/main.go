@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"flag"
+	"github.com/nguyen-vti/db-gateway/internal/control"
+	"github.com/nguyen-vti/db-gateway/internal/gateway"
 	"log"
 	"net/http"
 	"os"
@@ -24,12 +26,12 @@ func main() {
 	if (*cert == "") != (*key == "") {
 		log.Fatal("both TLS cert and key required")
 	}
-	g, e := OpenGateway(*db)
+	g, e := gateway.OpenGateway(*db)
 	if e != nil {
 		log.Fatal(e)
 	}
 	defer g.Close()
-	server := &http.Server{Addr: *addr, Handler: NewHandler(g, token), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 165 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	server := &http.Server{Addr: *addr, Handler: control.NewHandler(g, token), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second, WriteTimeout: 165 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {

@@ -1,0 +1,27 @@
+=== RUN   TestRealAnalytics
+    analytics_integration_test.go:178: PASS postgresql: 1 observed calls, 1 normalized patterns
+    analytics_integration_test.go:178: PASS redis: 6 observed calls, 5 normalized patterns
+    analytics_integration_test.go:178: PASS mongodb: 2 observed calls, 2 normalized patterns
+    analytics_integration_test.go:178: PASS clickhouse: 8 observed calls, 4 normalized patterns
+    analytics_integration_test.go:178: PASS clickhouse-http: 5 observed calls, 2 normalized patterns
+--- PASS: TestRealAnalytics (5.28s)
+=== RUN   TestRealDatabases
+    integration_test.go:67: PASS postgresql client pool STG read, protocol preflight/seed
+    integration_test.go:67: PASS redis client pool STG read, protocol preflight/seed
+    integration_test.go:67: PASS mongodb client pool STG read, protocol preflight/seed
+    integration_test.go:67: PASS clickhouse client pool STG read, protocol preflight/seed
+    integration_test.go:67: PASS clickhouse-http client pool STG read, protocol preflight/seed
+    integration_test.go:82: PASS postgresql same endpoint and persistent client PRE read
+    integration_test.go:82: PASS redis same endpoint and persistent client PRE read
+    integration_test.go:82: PASS mongodb same endpoint and persistent client PRE read
+    integration_test.go:82: PASS clickhouse same endpoint and persistent client PRE read
+    integration_test.go:82: PASS clickhouse-http same endpoint and persistent client PRE read
+    integration_test.go:98: PASS postgresql write only reached PRE
+    integration_test.go:98: PASS redis write only reached PRE
+    integration_test.go:98: PASS mongodb write only reached PRE
+    integration_test.go:98: PASS clickhouse write only reached PRE
+    integration_test.go:98: PASS clickhouse-http write only reached PRE
+    integration_test.go:113: PASS 5 real routes STG → PRE → STG using unchanged client objects
+--- PASS: TestRealDatabases (2.24s)
+PASS
+ok  	github.com/nguyen-vti/db-gateway/internal/gateway	7.537s
