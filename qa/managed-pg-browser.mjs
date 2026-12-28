@@ -27,6 +27,17 @@ try {
  const mappings={stg:{logical_prefix:'app_prod_',physical_prefix:'app_stg_'},pre:{logical_prefix:'app_prod_',physical_prefix:'app_pre_'}};
  await d.getByLabel('Database mappings (JSON)',{exact:true}).fill(JSON.stringify(mappings));await d.getByRole('button',{name:'Save',exact:true}).click();await d.waitFor({state:'detached'});
  const route=(await call('GET','/api/state')).routes[0];assert.equal(route.mode,'managed');assert.equal(route.kind,kind);assert.equal(route.managed.gateway_user,'service_fixture');assert.equal(route.managed.password_stored,true);assert.equal(route.managed.mappings.stg.logical_prefix,'app_prod_');
- await page.getByRole('row').filter({hasText:'Managed PG'}).getByRole('button',{name:'Edit'}).click();d=page.getByRole('dialog');assert.equal(await d.getByLabel('Gateway password').inputValue(),'');assert.equal(await d.getByLabel('Route mode').isDisabled(),true);await d.getByRole('button',{name:'Save',exact:true}).click();await d.waitFor({state:'detached'});assert.equal((await call('GET','/api/state')).routes[0].managed.password_stored,true);assert.deepEqual(errors,[]);
+ await page.getByRole('row').filter({hasText:'Managed PG'}).getByRole('button',{name:'Edit'}).click();d=page.getByRole('dialog');assert.equal(await d.getByLabel('Gateway password').inputValue(),'');assert.equal(await d.getByLabel('Route mode').isDisabled(),true);await d.getByRole('button',{name:'Save',exact:true}).click();await d.waitFor({state:'detached'});assert.equal((await call('GET','/api/state')).routes[0].managed.password_stored,true);assert.equal((await call('GET','/api/state')).routes[0].read_only.stg,true);
+ const row=page.getByRole('row').filter({hasText:'Managed PG'});
+ await row.getByRole('button',{name:'Write policy'}).click();d=page.getByRole('dialog');
+ await d.getByLabel('Access',{exact:true}).selectOption('write');await d.getByLabel('Write confirmation').fill('wrong');
+ await d.getByRole('button',{name:'Save policy'}).click();
+ await page.getByRole('status').filter({hasText:'explicit write-enable confirmation required'}).last().waitFor();
+ await d.getByLabel('Write confirmation').fill('ENABLE WRITE managed stg');await d.getByRole('button',{name:'Save policy'}).click();await d.waitFor({state:'detached'});
+ assert.equal((await call('GET','/api/state')).routes[0].read_only.stg,false);
+ await row.getByRole('button',{name:'Write policy'}).click();d=page.getByRole('dialog');await d.getByLabel('Access',{exact:true}).selectOption('read');
+ await d.getByRole('button',{name:'Save policy'}).click();await d.waitFor({state:'detached'});
+ const policyState=await call('GET','/api/state');assert.equal(policyState.routes[0].read_only.stg,true);assert(policyState.audit.some(a=>a.action==='managed.write_policy'&&a.detail.includes('read-write')));assert(policyState.audit.some(a=>a.action==='managed.write_policy'&&a.detail.includes('read-only')));
+ assert.deepEqual(errors,[]);
  console.log('PASS Chromium managed route form: mode, credentials, mapping, redaction and blank edit preserve');
 }finally{await browser?.close();if(child&&child.exitCode===null&&child.signalCode===null){child.kill('SIGTERM');await new Promise(ok=>child.once('exit',ok))}await rm(tmp,{recursive:true,force:true})}

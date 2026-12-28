@@ -17,9 +17,14 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-type Proxy struct{ tlsConfig *tls.Config }
+type Proxy struct {
+	tlsConfig *tls.Config
+	readTx    readTxTracker
+}
 
-func New(tlsConfig *tls.Config) *Proxy { return &Proxy{tlsConfig: tlsConfig} }
+func New(tlsConfig *tls.Config) *Proxy {
+	return &Proxy{tlsConfig: tlsConfig, readTx: readTxTracker{live: map[readTxKey]readTxState{}}}
+}
 func hello(name string) bson.Raw {
 	// A synthetic single direct endpoint; never advertise physical server hosts.
 	return packed(bson.D{
@@ -55,7 +60,7 @@ func authDB(m proxy.Mapping, db string) bool {
 
 // Serve processes bounded MongoDB frames sequentially on a dedicated upstream
 // socket. attach ties that socket to the owning gateway session for forced close.
-func (p *Proxy) Serve(ctx context.Context, raw net.Conn, user string, v proxy.Verifier, m proxy.Mapping, u adapter.Upstream, attach func(net.Conn) bool) error {
+func (p *Proxy) Serve(ctx context.Context, raw net.Conn, user string, v proxy.Verifier, m proxy.Mapping, u adapter.Upstream, readOnly bool, attach func(net.Conn) bool) error {
 	c := raw
 	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 	if p.tlsConfig != nil {
@@ -180,6 +185,16 @@ func (p *Proxy) Serve(ctx context.Context, raw net.Conn, user string, v proxy.Ve
 			}
 			continue
 		}
+		if readOnly {
+			if e = checkReadOnly(cmd, f.Doc); e != nil {
+				if e = response(c, f, errorDoc(13, "managed environment is read-only")); e != nil {
+					return e
+				}
+				continue
+			}
+		}
+		var tx readTxKey
+		var txStarted bool
 		cmd, logical, physical, e := rewriteRequest(&f, m)
 		if e != nil {
 			if e = response(c, f, errorDoc(13, "command or database mapping denied")); e != nil {
@@ -187,20 +202,44 @@ func (p *Proxy) Serve(ctx context.Context, raw net.Conn, user string, v proxy.Ve
 			}
 			continue
 		}
+		if readOnly {
+			tx, txStarted, e = p.admitReadTransaction(u.ID, cmd, f.Doc)
+			if e != nil {
+				if e = response(c, f, errorDoc(13, "read-only transaction not admitted")); e != nil {
+					return e
+				}
+				continue
+			}
+		}
 		// Forward one full uncompressed message and its correlated response, preserving
 		// BSON types, document sequence payloads, lsid, txnNumber and write concern.
 		_ = upstream.SetDeadline(time.Now().Add(120 * time.Second))
 		if e = writeFrame(upstream, f); e != nil {
+			if txStarted {
+				p.readTx.finish(tx)
+			}
 			return e
 		}
 		r, e := readFrame(upstream)
 		if e != nil {
+			if txStarted {
+				p.readTx.finish(tx)
+			}
 			return e
 		}
 		if r.Op != opMsg || r.Flags != 0 || r.ResponseTo != f.ID || len(r.Sequences) != 0 {
+			if txStarted {
+				p.readTx.finish(tx)
+			}
 			return errors.New("unexpected backend wire response")
 		}
 		_ = upstream.SetDeadline(time.Time{})
+		if readOnly && txStarted && okDoc(r.Doc) {
+			p.readTx.activate(tx)
+		}
+		if readOnly && ((txStarted && !okDoc(r.Doc)) || (cmd == "commitTransaction" && okDoc(r.Doc)) || cmd == "abortTransaction") {
+			p.readTx.finish(tx)
+		}
 		r.Doc, e = rewriteResponse(r.Doc, cmd, logical, physical, m)
 		if e != nil {
 			return e

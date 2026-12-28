@@ -48,6 +48,28 @@ try{
  const uri=(pw=servicePassword,user=serviceUser,auth='admin')=>'mongodb://'+user+':'+pw+'@127.0.0.1:'+routePort+'/app_prod_users?directConnection=true&authSource='+auth;
  const opts={serverSelectionTimeoutMS:5000,connectTimeoutMS:3000,maxPoolSize:1,retryWrites:false,compressors:["zlib"], ...(tlsCert?{tls:true,tlsCAFile:tlsCert}:{})};
  async function idle(){for(let i=0;i<80;i++){const r=(await request('GET','/api/state')).routes[0];if(r.connections===0&&r.pending===0)return;await sleep(20)}throw new Error('gateway connections did not close')}
+ const policyURL='/api/routes/mongo/write-policy';
+ function policy(allow,confirmation=''){return request('POST',policyURL,{environment:'stg',allow_write:allow,confirmation})}
+ assert.equal((await request('GET','/api/state')).routes[0].read_only.stg,true);
+ for(const [name,driver,version] of drivers){
+  const c=new driver.MongoClient(uri(),opts);await c.connect();
+  try{
+   const col=c.db('app_prod_users').collection('fixture_items');
+   assert.equal((await col.findOne({marker:'stg'})).marker,'stg');
+   for(const op of [
+    ()=>col.insertOne({guard:'denied'}),()=>col.updateOne({marker:'stg'},{$set:{guard:'denied'}}),()=>col.deleteOne({marker:'stg'}),()=>col.findOneAndUpdate({marker:'stg'},{$set:{guard:'denied'}}),()=>col.createIndex({guard:1}),
+    ()=>col.aggregate([{$out:'guard_denied'}]).toArray(),()=>col.aggregate([{$facet:{nested:[{$merge:'guard_denied'}]}}]).toArray()
+   ])await assert.rejects(op(),e=>e.code===13);
+   const session=c.startSession();try{session.startTransaction();assert.equal((await col.findOne({marker:'stg'},{session})).marker,'stg');await session.commitTransaction()}finally{await session.endSession()}
+   const denied=await fetch(base+policyURL,{method:'POST',headers,body:JSON.stringify({environment:'stg',allow_write:true,confirmation:'ENABLE WRITE mongo stg'})});assert.equal(denied.status,400);
+  }finally{await c.close();await idle()}
+  console.log('PASS',name,version,'default STG read-only, read transaction, strict write/DDL/nested $out/$merge denied');
+ }
+ assert.equal(await admin.db('app_stg_users').collection('fixture_items').countDocuments(),1);
+ assert.equal((await admin.db('app_stg_users').listCollections({name:'guard_denied'}).toArray()).length,0);
+ const unconfirmed=await fetch(base+policyURL,{method:'POST',headers,body:JSON.stringify({environment:'stg',allow_write:true})});assert.equal(unconfirmed.status,400);
+ await policy(true,'ENABLE WRITE mongo stg');
+ const opened=await request('GET','/api/state');assert.equal(opened.routes[0].read_only.stg,false);assert(opened.audit.some(a=>a.action==='managed.write_policy'&&a.detail.includes('read-write')));
  for(const [name,driver,version] of drivers){
   for(const [pw,user] of [['incorrect-password',serviceUser],[servicePassword,'wrong_user']]){
    const bad=new driver.MongoClient(uri(pw,user),opts);
@@ -82,4 +104,17 @@ try{
  await request('POST','/api/switch',{group:'fixture',environment:'pre',timeout_ms:5000,force:false});
  for(const [name,driver] of drivers){const c=new driver.MongoClient(uri(),opts);await c.connect();try{assert.equal((await c.db('app_prod_users').collection('fixture_items').findOne()).marker,'pre');assert.equal((await c.db('app_prod_exception').collection('fixture_items').findOne()).marker,'legacy-pre');assert.equal(await c.db('app_prod_users').collection('fixture_items').countDocuments({test:name}),0)}finally{await c.close();await idle()}}
  console.log('PASS unchanged logical DB and service account after STG -> PRE switch, environment isolation');
+ // The fixture backend can additionally enforce a real read-only role.
+ const roPassword=randomBytes(24).toString('hex');await admin.db('admin').command({createUser:'backend_stg_readonly',pwd:roPassword,roles:[{role:'read',db:'app_stg_users'},{role:'read',db:'legacy_stg'}],mechanisms:['SCRAM-SHA-256']});
+ await request('PUT','/api/upstreams',{...upstreamStg,user:'backend_stg_readonly',password:roPassword});
+ await request('POST','/api/switch',{group:'fixture',environment:'stg',timeout_ms:5000,force:false});
+ const roClient=new drivers[2][1].MongoClient(uri(),opts);await roClient.connect();try{
+  const col=roClient.db('app_prod_users').collection('fixture_items');
+  assert.equal((await col.findOne({marker:'stg'})).marker,'stg');
+  await assert.rejects(col.insertOne({guard:'backend-denied'}),e=>e.code===13);
+ }finally{await roClient.close();await idle()}
+ await policy(false);
+ assert.equal(await admin.db('app_stg_users').collection('fixture_items').countDocuments({guard:{$exists:true}}),0);
+ assert((await request('GET','/api/state')).audit.some(a=>a.action==='managed.write_policy'&&a.detail.includes('read-only')));
+ console.log('PASS backend read-only role denies writes even with explicit gateway write override; restored STG read-only');
 }finally{await setup?.close().catch(()=>{});await admin?.close().catch(()=>{});if(gateway&&gateway.exitCode===null&&gateway.signalCode===null){gateway.kill('SIGTERM');await new Promise(ok=>gateway.once('exit',ok))}await rm(temp,{recursive:true,force:true})}

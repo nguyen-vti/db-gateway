@@ -61,7 +61,7 @@ func OpenStore(path string) (*Store, error) {
 }
 func (s *Store) close() { s.db.Close(); s.lock.Close() }
 func (s *Store) load() (config, error) {
-	c := config{Upstreams: map[string]Upstream{}, Routes: map[string]Route{}, UpstreamSecrets: map[string]string{}, RouteSecrets: map[string]string{}}
+	c := config{Upstreams: map[string]Upstream{}, Routes: map[string]Route{}, UpstreamSecrets: map[string]string{}, RouteSecrets: map[string]string{}, RouteReadOnly: map[string]map[string]bool{}}
 	var b string
 	e := s.db.QueryRow("SELECT data FROM config WHERE id=1").Scan(&b)
 	if errors.Is(e, sql.ErrNoRows) {
@@ -73,6 +73,9 @@ func (s *Store) load() (config, error) {
 	e = json.Unmarshal([]byte(b), &c)
 	if c.Upstreams == nil || c.Routes == nil {
 		return c, errors.New("invalid stored config")
+	}
+	if c.RouteReadOnly == nil {
+		c.RouteReadOnly = map[string]map[string]bool{}
 	}
 	if c.RouteSecrets == nil {
 		c.RouteSecrets = map[string]string{}

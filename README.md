@@ -91,7 +91,7 @@ In Upstreams, enter the actual password in the write-only **Stored password** fi
 
 ## Managed PostgreSQL (experimental)
 
-Managed mode is off by default. Existing routes remain transparent. Enable only for isolated test databases: `DB_GATEWAY_EXPERIMENTAL_MANAGED=1` plus a persistent `DB_GATEWAY_SECRET_KEY`. Non-loopback **managed** listeners need a TLS certificate/key (`DB_GATEWAY_MANAGED_TLS_CERT`, `DB_GATEWAY_MANAGED_TLS_KEY`); mount them read-only in Docker. On loopback, the gateway returns N to SSLRequest if no certificate is set. A configured frontend certificate requires TLS for normal connections. Upstream TLS uses verified server names and OS roots when enabled. Do not use these experimental routes against real writable environments before read-only enforcement and transaction-aware draining are implemented.
+Managed mode is off by default. Existing routes remain transparent. Enable only for isolated test databases: `DB_GATEWAY_EXPERIMENTAL_MANAGED=1` plus a persistent `DB_GATEWAY_SECRET_KEY`. Non-loopback **managed** listeners need a TLS certificate/key (`DB_GATEWAY_MANAGED_TLS_CERT`, `DB_GATEWAY_MANAGED_TLS_KEY`); mount them read-only in Docker. On loopback, the gateway returns N to SSLRequest if no certificate is set. A configured frontend certificate requires TLS for normal connections. Upstream TLS uses verified server names and OS roots when enabled. Do not use these experimental routes against real writable environments before transaction-aware draining is implemented and restricted upstream roles are verified.
 
 Create independent upstream users with credentials stored or referenced through `password_env`. The route has one stable gateway user/password, logically mapped database names and independent targets. Example using synthetic names:
 
@@ -121,9 +121,24 @@ The same managed route fields support `kind: mongodb`. Use a direct endpoint and
 
 Per-command OP_MSG `$db` is mapped inside the gateway; unmapped names fail closed. MongoDB selects a DB per command: if the client authenticates against admin, an unmapped application DB is rejected on the first operation rather than during hello; unmapped non-admin authentication DB is rejected during SCRAM. Ordinary BSON and document sequences retain their encoded types/values, transaction/session fields, and collection names. The gateway maps the control cursor namespace back for getMore and filters/reverses listDatabases to mapped logical names, recalculating sizes; listDatabases filters are not supported. Exact overrides take precedence for inverse listing and duplicate physical overrides are rejected. Administrative authentication, hello, ping and transaction/session control have an explicit path; other admin commands are rejected. User document fields are not rewritten. Every authenticated frontend owns a backend socket; no server topology discovery, transaction replay or cursor migration.
 
-**Do not use against real project databases yet.** STG write safeguards and transaction-aware idle draining are separate subsequent gates. The experimental env flag is still required. Until graceful draining is implemented, close MongoClient pools (including monitoring sockets) before a safe switch and reconnect to the same DSN.
+**Do not use against real project databases yet.** STG write safeguards are implemented; transaction-aware idle draining remains a separate gate. The experimental env flag is still required. Until graceful draining is implemented, close MongoClient pools (including monitoring sockets) before a safe switch and reconnect to the same DSN.
 
 Verification: `npm ci --prefix qa/managed-mongo`, build the binary, use `qa/managed-mongo.mjs` only on a *fresh disposable* keyfile-authenticated replica set initialized as fixtureRS, or use the CI fixture workflow; the script explicitly requires `DBGW_MANAGED_MONGO_REAL=1` and creates accounts, databases/collections, replica configuration and test transactions. Driver versions are pinned 4.1.4, 5.9.2, and 6.21.0. Hosted CI tests plain and certificate-verified TLS front.
+
+## Managed write policy (STG is read-only by default)
+
+Existing transparent routes are unaffected. For managed routes, `stg` and `staging` (case-insensitive) default to read only. Other environments default to read-write; explicitly restrict them if required. The route table shows the active environment's policy, and **Write policy** opens the per-environment setting. To enable writes, type exactly `ENABLE WRITE <route-id> <environment>`. The separate authenticated endpoint is:
+
+```json
+POST /api/routes/orders/write-policy
+{"environment":"stg","allow_write":true,"confirmation":"ENABLE WRITE orders stg"}
+```
+
+For read-only access send `allow_write: false` without confirmation. The policy and audit entry are persisted atomically; generic route edits cannot inject an override. Explicit restrictions survive target identity changes, while a write-enable override is not carried across a changed target/mapping/gateway identity. At this stage active policy changes require all existing/pending connections to close; inactive environment settings can be changed independently. Do not treat a UI badge as proof of backend permission.
+
+- MongoDB gateway rejects everything except the explicit read and cursor/session/transaction-cleanup allowlist, including inserts, updates/deletes, DDL, findAndModify and nested `$out`/`$merge`/server-side JavaScript. BSON sequences cannot bypass the command check. Commit in read-only mode requires a transaction admitted successfully under the same current policy, not an unknown transaction left by a previously writable socket. Abort can clean up unknown transactions. Auth/backend role permissions still apply.
+- PostgreSQL sets `default_transaction_read_only=on` at backend connection startup. It is an **accident guard, not a security boundary**: SQL clients can turn it off or request a read-write transaction. For an actual STG deployment, configure a separate least-privilege PostgreSQL account with only CONNECT/USAGE/SELECT as required and verify its grants. Never rely on this setting alone. The fixture test intentionally disables the session default and verifies that a real restricted role still cannot write.
+- Managed mode remains experimental/test-only until transaction/idle-aware switching is validated. The local fixture CI tests default read-only denials, explicit audited enable/disable, actual restricted upstream accounts, and unchanged data. No writes to a real STG are needed to prove the live account's grants.
 
 ## First switch
 
