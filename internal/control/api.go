@@ -78,12 +78,15 @@ func NewHandler(g *gateway.Gateway, token string) http.Handler {
 		finish(w, g.ProbeUpstream(ctx, r.PathValue("id")))
 	}))
 	mux.HandleFunc("PUT /api/routes", auth(func(w http.ResponseWriter, r *http.Request) {
-		var route gateway.Route
-		if e := readJSON(w, r, &route); e != nil {
+		var in struct {
+			gateway.Route
+			Password *string `json:"managed_password"`
+		}
+		if e := readJSON(w, r, &in); e != nil {
 			finish(w, e)
 			return
 		}
-		finish(w, g.PutRoute(route))
+		finish(w, g.PutRouteWithPassword(in.Route, in.Password))
 	}))
 	mux.HandleFunc("DELETE /api/routes/{id}", auth(func(w http.ResponseWriter, r *http.Request) { finish(w, g.DeleteRoute(r.PathValue("id"))) }))
 	mux.HandleFunc("POST /api/switch", auth(func(w http.ResponseWriter, r *http.Request) {

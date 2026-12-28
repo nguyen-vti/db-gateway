@@ -26,6 +26,58 @@ jobs:
       - run: go test -race -count=1 ./...
       - run: make build
 
+  managed-pg:
+    name: PostgreSQL managed integration (${{ matrix.transport }})
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        transport: [plain, tls]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: fixture
+          POSTGRES_PASSWORD: disposable-ci-pg-fixture
+          POSTGRES_DB: postgres
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U fixture -d postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: make build
+      - run: npm ci --prefix qa/managed-pg --no-audit --no-fund
+      - name: Exercise actual Node pg 8.7.3 and 8.11.5
+        env:
+          DBGW_MANAGED_PG_REAL: '1'
+          DBGW_MANAGED_PG_ADDR: 127.0.0.1:${{ job.services.postgres.ports['5432'] }}
+          DBGW_MANAGED_PG_ADMIN_PASSWORD: disposable-ci-pg-fixture
+          TRANSPORT: ${{ matrix.transport }}
+        run: |
+          export DBGW_PG_NODE_MODULES="$PWD/qa/managed-pg"
+          export DBGW_BINARY="$PWD/bin/db-gateway"
+          if [[ "$TRANSPORT" == tls ]]; then
+            export DBGW_PG_FRONT_TLS_CERT="$RUNNER_TEMP/gw.crt"
+            export DBGW_PG_FRONT_TLS_KEY="$RUNNER_TEMP/gw.key"
+            openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+              -keyout "$DBGW_PG_FRONT_TLS_KEY" -out "$DBGW_PG_FRONT_TLS_CERT" \
+              -subj /CN=localhost -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' >/dev/null 2>&1
+          fi
+          node qa/managed-pg.mjs
+
   image:
     name: Docker build + smoke (${{ matrix.arch }})
     needs: checks
@@ -71,7 +123,7 @@ jobs:
     name: Publish multi-arch image to GHCR
     # Never grant registry write access to a pull_request build.
     if: github.event_name == 'push'
-    needs: image
+    needs: [image, managed-pg]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

@@ -5,3 +5,5 @@
 *.db.lock
 bin
 qa/node_modules
+
+qa/**/node_modules

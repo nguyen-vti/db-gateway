@@ -89,6 +89,32 @@ Keep that key in your secret manager or restricted server environment. For Docke
 
 In Upstreams, enter the actual password in the write-only **Stored password** field, or specify `password_env` instead. State returns only `password_stored: true` for encrypted credentials. Saving with no password field preserves an existing credential; explicitly sending `"password": ""` removes it. The two credential sources are mutually exclusive. On startup, missing/wrong keys or corrupted ciphertext fail closed if secrets exist; existing env-only installations continue without a key. The encrypted value is transactionally stored with configuration and audit, with a fresh nonce and upstream identity as authenticated context. No automatic key rotation; preserve the original key for backup recovery. Do not downgrade a populated encrypted store to an older binary that does not understand encrypted credentials; back up the stopped database before upgrading. This feature does not translate service authentication or database names in transparent mode.
 
+## Managed PostgreSQL (experimental)
+
+Managed mode is off by default. Existing routes remain transparent. Enable only for isolated test databases: `DB_GATEWAY_EXPERIMENTAL_MANAGED=1` plus a persistent `DB_GATEWAY_SECRET_KEY`. Non-loopback **managed** listeners need a TLS certificate/key (`DB_GATEWAY_MANAGED_TLS_CERT`, `DB_GATEWAY_MANAGED_TLS_KEY`); mount them read-only in Docker. On loopback, the gateway returns N to SSLRequest if no certificate is set. A configured frontend certificate requires TLS for normal connections. Upstream TLS uses verified server names and OS roots when enabled. Do not use these experimental routes against real writable environments before read-only enforcement and transaction-aware draining are implemented.
+
+Create independent upstream users with credentials stored or referenced through `password_env`. The route has one stable gateway user/password, logically mapped database names and independent targets. Example using synthetic names:
+
+```json
+{
+  "id": "orders", "name": "Orders", "kind": "postgresql", "group": "pilot",
+  "listen": "127.0.0.1:15432", "active": "stg", "mode": "managed",
+  "targets": {"stg": "orders-stg", "pre": "orders-pre"},
+  "managed": {
+    "gateway_user": "app_service",
+    "mappings": {
+      "stg": {"logical_prefix": "app_prod_", "physical_prefix": "app_stg_", "overrides": {"app_prod_special": "legacy_stg"}},
+      "pre": {"logical_prefix": "app_prod_", "physical_prefix": "app_pre_"}
+    }
+  },
+  "managed_password": "<generate a unique password at least 12 bytes>"
+}
+```
+
+Use the New route dialog or PUT /api/routes. Exact overrides take precedence; an empty override denies the logical DB, and unmatched names are rejected. Prefixes are anchored and need a nonempty suffix. The gateway-facing SCRAM-SHA-256 verifier is encrypted; the service password is never returned or persisted as plaintext. Client startup accepts protocol 3.0, explicit username and database, UTF8, application_name; other startup options are rejected rather than silently dropped. The backend uses the independently configured upstream credentials. Queries, schema, table names, transaction state and SQL payload are not rewritten. PostgreSQL v3.0 CancelRequest uses route-local random keys scoped to the client's peer IP; gateway handles TLS negotiation and sends the cancellation to the original server, not the active new destination. A bounded reserve of eight startup slots allows cancellations even when the normal connection limit is full; ordinary connections in the reserve are rejected. The stable DSN only works for new/reconnected sessions after switching; at this stage safe switch still drains existing sockets, so close pools before switching or use force with the documented risk. Transaction-aware idle eviction will be added separately.
+
+Disposable verification: `qa/managed-pg.mjs` runs Node pg 8.7.3 and 8.11.5 against an explicitly disposable password-authenticated PostgreSQL fixture. Hosted CI provisions fresh PG per plain/TLS test and gates GHCR publication. For local reproduction, install pinned drivers with `npm ci --prefix qa/managed-pg`, build the gateway and set `DBGW_PG_NODE_MODULES` to that directory, `DBGW_BINARY` to the binary, `DBGW_MANAGED_PG_REAL=1`, `DBGW_MANAGED_PG_ADDR` to a new loopback PostgreSQL instance with fixture superuser `fixture`, and `DBGW_MANAGED_PG_ADMIN_PASSWORD` to its disposable password. Never point the fixture script at an existing DB because it creates synthetic roles, databases and tables.
+
 ## First switch
 
 1. In **Upstreams**, add `orders-stg` and `orders-pre`. Select PostgreSQL; enter host:port, environment `stg`/`pre`, probe user/database and an optional secret environment-variable name. Test both connections. `protocol` is recommended; `tcp` only proves connectivity.
