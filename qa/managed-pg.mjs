@@ -45,6 +45,8 @@ try {
  if(!tlsCert){
   // SSLRequest negotiation explicitly declines TLS on loopback (no certificate configured).
   const result=await new Promise((ok,err)=>{const c=net.createConnection({host:'127.0.0.1',port:routePort},()=>{let b=Buffer.alloc(8);b.writeInt32BE(8,0);b.writeInt32BE(80877103,4);c.write(b)});c.once('data',b=>{ok(b.toString());c.destroy()});c.once('error',err)});assert.equal(result,'N');
+  // Closing the raw probe socket is asynchronous; do not race its counted startup slot.
+  await idle();
  }
  async function cancel(client,wrong=false){
   // PostgreSQL v3.0 cancellation keys received from the gateway, never upstream.
@@ -85,7 +87,7 @@ try {
  const switching=request('POST','/api/switch',{group:'fixture',environment:'pre',timeout_ms:5000,force:false});
  for(let i=0;i<50;i++){if((await request('GET','/api/state')).routes[0].paused)break;await sleep(20)}
  assert.equal((await request('GET','/api/state')).routes[0].paused,true);
- await cancel(active);await canceled;await active.end();await switching;
+ await cancel(active);await canceled;await active.end();await switching;await idle();
  console.log('PASS CancelRequest while route is paused and normal connection cap is full');
  for(const [name,driver] of drivers){
   const c=new driver.Client(options);await c.connect();try{assert.deepEqual((await c.query('select current_database() db, current_user usr')).rows[0],{db:'app_pre_users',usr:'backend_pre'});}finally{await c.end();await idle()}
