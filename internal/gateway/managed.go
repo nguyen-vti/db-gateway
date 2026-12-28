@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/nguyen-vti/db-gateway/internal/proxy"
+	"github.com/nguyen-vti/db-gateway/internal/proxy/mongodb"
 	"github.com/nguyen-vti/db-gateway/internal/proxy/postgresql"
 )
 
@@ -53,8 +54,13 @@ func (g *Gateway) validateManaged(r Route) error {
 func (g *Gateway) newRuntime(r Route, l net.Listener) *runtimeRoute {
 	rt := &runtimeRoute{route: r, listener: l, sessions: map[*session]struct{}{}}
 	if mode(r) == proxy.Managed {
-		rt.pg = postgresql.New(g.managedTLS)
-		rt.handshakes = map[net.Conn]struct{}{}
+		if r.Kind == "postgresql" {
+			rt.pg = postgresql.New(g.managedTLS)
+			rt.handshakes = map[net.Conn]struct{}{}
+		}
+		if r.Kind == "mongodb" {
+			rt.mongo = mongodb.New(g.managedTLS)
+		}
 	}
 	return rt
 }
@@ -103,4 +109,22 @@ func (g *Gateway) setRouteCredential(c *config, r Route, password *string) error
 	}
 	c.RouteSecrets[r.ID] = ct
 	return nil
+}
+
+// Mongo's sequential frame relay counts delivered frontend transport bytes,
+// including handshake, without inspecting application payload for analytics.
+type countedConn struct {
+	net.Conn
+	in, out uint64
+}
+
+func (c *countedConn) Read(b []byte) (int, error) {
+	n, e := c.Conn.Read(b)
+	c.in += uint64(n)
+	return n, e
+}
+func (c *countedConn) Write(b []byte) (int, error) {
+	n, e := c.Conn.Write(b)
+	c.out += uint64(n)
+	return n, e
 }

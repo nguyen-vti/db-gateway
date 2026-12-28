@@ -9,6 +9,7 @@ import (
 	"github.com/nguyen-vti/db-gateway/internal/adapters"
 	"github.com/nguyen-vti/db-gateway/internal/analytics"
 	"github.com/nguyen-vti/db-gateway/internal/proxy"
+	"github.com/nguyen-vti/db-gateway/internal/proxy/mongodb"
 	"github.com/nguyen-vti/db-gateway/internal/proxy/postgresql"
 	"io"
 	"net"
@@ -68,6 +69,7 @@ type config struct {
 type runtimeRoute struct {
 	route                                 Route
 	pg                                    *postgresql.Proxy
+	mongo                                 *mongodb.Proxy
 	handshakes                            map[net.Conn]struct{}
 	listener                              net.Listener
 	sessions                              map[*session]struct{}
@@ -172,11 +174,18 @@ func validateRoute(c config, r Route) error {
 			return errors.New("transparent route cannot have managed configuration")
 		}
 	case proxy.Managed:
-		if r.Kind != "postgresql" {
-			return errors.New("managed mode currently supports PostgreSQL only")
+		if r.Kind != "postgresql" && r.Kind != "mongodb" {
+			return errors.New("managed mode currently supports PostgreSQL and MongoDB only")
 		}
 		if e := r.Managed.Validate(r.Targets); e != nil {
 			return e
+		}
+		if r.Kind == "mongodb" {
+			for _, m := range r.Managed.Mappings {
+				if e := mongodb.ValidateMapping(m); e != nil {
+					return e
+				}
+			}
 		}
 	default:
 		return errors.New("invalid route mode")
@@ -402,7 +411,7 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 			rt.sessions[s] = struct{}{}
 			route = cloneRoute(rt.route)
 			u = g.cfg.Upstreams[route.Targets[route.Active]]
-			if rt.pg != nil {
+			if rt.pg != nil || rt.mongo != nil {
 				u, resolveErr = g.resolveUpstream(u)
 				if resolveErr == nil {
 					verifier, resolveErr = g.routeVerifier(route)
@@ -423,6 +432,18 @@ func (g *Gateway) forward(rt *runtimeRoute, c net.Conn, overLimit bool) {
 		}
 	}
 	defer func() { s.close(); g.mu.Lock(); delete(rt.sessions, s); g.signal(); g.mu.Unlock() }()
+	if rt.mongo != nil {
+		if resolveErr != nil {
+			rt.failures.Add(1)
+			return
+		}
+		counter := &countedConn{Conn: c}
+		defer func() { rt.bytesIn.Add(counter.in); rt.bytesOut.Add(counter.out) }()
+		if e := rt.mongo.Serve(s.ctx, counter, route.Managed.GatewayUser, verifier, route.Managed.Mappings[route.Active], u, s.attach); e != nil && s.ctx.Err() == nil {
+			rt.failures.Add(1)
+		}
+		return
+	}
 	var b net.Conn
 	var e error
 	if rt.pg != nil {

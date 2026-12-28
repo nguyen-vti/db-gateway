@@ -1,0 +1,9 @@
+{
+  "dependencies": {
+    "mongo41": "npm:mongodb@4.1.4",
+    "mongo59": "npm:mongodb@5.9.2",
+    "mongo6": "npm:mongodb@6.21.0"
+  },
+  "name": "db-gateway-managed-mongo-fixtures",
+  "private": true
+}
