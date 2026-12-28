@@ -104,7 +104,7 @@ try {
   console.log('PASS',name,versions[i],tlsCert?'TLS':'plain',': SCRAM wrong/valid, DB denial, mapping/exception, extended query, transaction','and CancelRequest');
  }
  // Cancel while the group is paused and the managed connection cap is full.
- const active=new drivers[1][1].Client(options);await active.connect();
+ const active=new drivers[1][1].Client(options);active.on('error',()=>{});await active.connect();
  const longQuery=active.query('SELECT pg_sleep(10)');const canceled=assert.rejects(longQuery,e=>e.code==='57014');
  await sleep(100);
  const switching=request('POST','/api/switch',{group:'fixture',environment:'pre',timeout_ms:5000,force:false});
@@ -116,6 +116,44 @@ try {
   const c=new driver.Client(options);await c.connect();try{assert.deepEqual((await c.query('select current_database() db, current_user usr')).rows[0],{db:'app_pre_users',usr:'backend_pre'});}finally{await c.end();await idle()}
  }
  console.log('PASS same logical database and gateway account, unchanged DSN after STG -> PRE switch (clients reconnected; service process remains)');
+ // Keep the same pool object and DSN across a switch. Idle sockets
+ // must close automatically, while an open transaction stays on its old DB.
+ async function switchingTo(environment,timeout_ms=3000){
+  return fetch(base+'/api/switch',{method:'POST',headers:authHeaders,body:JSON.stringify({group:'fixture',environment,timeout_ms,force:false})});
+ }
+ async function waitPaused(){for(let i=0;i<100;i++){if((await request('GET','/api/state')).routes[0].paused)return;await sleep(10)}throw new Error('not paused')}
+ for(const [name,driver] of drivers){
+  const pool=new driver.Pool({...options,max:1});pool.on('error',()=>{});
+  try{
+   assert.equal((await pool.query('select current_database() db')).rows[0].db,'app_pre_users');
+   const result=await switchingTo('stg',1000);assert.equal(result.status,200,await result.text());
+   await sleep(100);
+   const tx=await pool.connect();tx.on('error',()=>{});
+   try{
+    await tx.query('BEGIN');await tx.query('INSERT INTO fixture_probe VALUES(500,$1)',['drain-test']);
+    const timed=await switchingTo('pre',150);assert.equal(timed.status,400);assert.equal((await request('GET','/api/state')).routes[0].active,'stg');
+    assert.equal((await tx.query('select current_database() db')).rows[0].db,'app_stg_users');
+    await tx.query('ROLLBACK');await tx.query('BEGIN');await tx.query('INSERT INTO fixture_probe VALUES(501,$1)',['committed-old']);
+    const sw=switchingTo('pre');await waitPaused();await tx.query('SELECT 1');await tx.query('COMMIT');
+    const done=await sw;assert.equal(done.status,200,await done.text());
+   }finally{tx.release()}
+   await sleep(100);assert.equal((await pool.query('select current_database() db')).rows[0].db,'app_pre_users');
+   const verify=new driver.Client({host:'127.0.0.1',port:pgPort,user:'backend_stg',password:backendPassword.stg,database:'app_stg_users'});
+   await verify.connect();try{assert.equal((await verify.query('SELECT count(*)::int n FROM fixture_probe WHERE id=501')).rows[0].n,1);await verify.query('DELETE FROM fixture_probe WHERE id=501')}finally{await verify.end()}
+
+  }finally{await pool.end();await idle()}
+  console.log('PASS',name,'same pool idle switch, transaction drain, timeout rollback, reconnect');
+ }
+ // A severed session with an outstanding operation has an unknown
+ // outcome. Do not claim a subsequent non-forced switch is safe.
+ const interrupted=new drivers[1][1].Client(options);interrupted.on('error',()=>{});await interrupted.connect();
+ const interruptedQuery=interrupted.query('select pg_sleep(3)').catch(()=>{});
+ await sleep(100);interrupted.connection.stream.destroy();await interruptedQuery;await idle();
+ const unsafe=await switchingTo('stg',150);assert.equal(unsafe.status,400,'unknown prior query outcome was treated as idle');
+ assert.equal((await request('GET','/api/state')).routes[0].active,'pre');assert.equal((await request('GET','/api/state')).routes[0].uncertain_outcome,true);
+ await request('POST','/api/switch',{group:'fixture',environment:'stg',timeout_ms:5000,force:true});
+ await request('POST','/api/switch',{group:'fixture',environment:'pre',timeout_ms:5000,force:false});
+ console.log('PASS unknown PostgreSQL query outcome blocks safe switch until explicit force');
  // A backend least-privilege role remains read-only even if a client turns off the PG session default.
  await policy(false);
  await request('PUT','/api/upstreams',{id:'stg',name:'stg',kind:'postgresql',environment:'stg',address:endpoint,probe:'protocol',user:'backend_stg_readonly',database:'app_stg_users',password:roPassword});

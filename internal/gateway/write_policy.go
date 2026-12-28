@@ -84,7 +84,7 @@ func (g *Gateway) SetWritePolicy(id, env string, allowWrite bool, confirmation s
 	if readOnly(g.cfg, rt.route, env) == !allowWrite {
 		return nil
 	}
-	if rt.route.Active == env && rt.inflight > 0 {
+	if rt.route.Active == env && (rt.inflight > 0 || rt.managedBusy()) {
 		return errors.New("close active and pending connections before changing active environment write policy")
 	}
 	c := clone(g.cfg)
