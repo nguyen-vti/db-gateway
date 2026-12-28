@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"crypto/cipher"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -11,11 +12,16 @@ import (
 )
 
 type Store struct {
-	db   *sql.DB
-	lock *flock.Flock
+	db      *sql.DB
+	lock    *flock.Flock
+	secrets cipher.AEAD
 }
 
 func OpenStore(path string) (*Store, error) {
+	secrets, err := secretCipher()
+	if err != nil {
+		return nil, err
+	}
 	f, e := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if e != nil {
 		return nil, e
@@ -51,11 +57,11 @@ func OpenStore(path string) (*Store, error) {
 		lock.Close()
 		return nil, e
 	}
-	return &Store{db: db, lock: lock}, nil
+	return &Store{db: db, lock: lock, secrets: secrets}, nil
 }
 func (s *Store) close() { s.db.Close(); s.lock.Close() }
 func (s *Store) load() (config, error) {
-	c := config{Upstreams: map[string]Upstream{}, Routes: map[string]Route{}}
+	c := config{Upstreams: map[string]Upstream{}, Routes: map[string]Route{}, UpstreamSecrets: map[string]string{}}
 	var b string
 	e := s.db.QueryRow("SELECT data FROM config WHERE id=1").Scan(&b)
 	if errors.Is(e, sql.ErrNoRows) {
@@ -67,6 +73,9 @@ func (s *Store) load() (config, error) {
 	e = json.Unmarshal([]byte(b), &c)
 	if c.Upstreams == nil || c.Routes == nil {
 		return c, errors.New("invalid stored config")
+	}
+	if c.UpstreamSecrets == nil {
+		c.UpstreamSecrets = map[string]string{}
 	}
 	return c, e
 }

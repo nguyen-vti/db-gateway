@@ -54,9 +54,10 @@ type State struct {
 	Version   int64       `json:"version"`
 }
 type config struct {
-	Upstreams map[string]Upstream `json:"upstreams"`
-	Routes    map[string]Route    `json:"routes"`
-	Version   int64               `json:"version"`
+	Upstreams       map[string]Upstream `json:"upstreams"`
+	Routes          map[string]Route    `json:"routes"`
+	Version         int64               `json:"version"`
+	UpstreamSecrets map[string]string   `json:"upstream_secrets,omitempty"`
 }
 type runtimeRoute struct {
 	route                                 Route
@@ -200,7 +201,10 @@ func validateRoute(c config, r Route) error {
 	return nil
 }
 func clone(c config) config {
-	out := config{Upstreams: map[string]Upstream{}, Routes: map[string]Route{}, Version: c.Version}
+	out := config{Upstreams: map[string]Upstream{}, Routes: map[string]Route{}, Version: c.Version, UpstreamSecrets: map[string]string{}}
+	for k, v := range c.UpstreamSecrets {
+		out.UpstreamSecrets[k] = v
+	}
 	for k, v := range c.Upstreams {
 		out.Upstreams[k] = v
 	}
@@ -226,6 +230,17 @@ func OpenGateway(path string) (*Gateway, error) {
 	if e != nil {
 		s.close()
 		return nil, e
+	}
+	for id, encoded := range c.UpstreamSecrets {
+		u, ok := c.Upstreams[id]
+		if !ok || u.PasswordEnv != "" {
+			s.close()
+			return nil, errors.New("invalid stored credential association")
+		}
+		if _, e = s.openPassword(id, encoded); e != nil {
+			s.close()
+			return nil, e
+		}
 	}
 	qm, e := analytics.NewManager(s.db)
 	if e != nil {
@@ -391,6 +406,14 @@ func event(action, id, detail, outcome string) Audit {
 	return Audit{time.Now().UTC().Format(time.RFC3339Nano), action, id, detail, outcome}
 }
 func (g *Gateway) PutUpstream(u Upstream) error {
+	return g.PutUpstreamWithPassword(u, nil)
+}
+
+// A nil password preserves the stored credential; an explicit empty value
+// removes it. The environment reference and stored secret are mutually exclusive.
+func (g *Gateway) PutUpstreamWithPassword(u Upstream, password *string) error {
+	u = u.WithoutResolvedPassword()
+	u.PasswordStored = false
 	if u.Probe == "" {
 		u.Probe = "protocol"
 	}
@@ -418,6 +441,23 @@ func (g *Gateway) PutUpstream(u Upstream) error {
 		}
 	}
 	c := clone(g.cfg)
+	if password != nil {
+		if *password == "" {
+			delete(c.UpstreamSecrets, u.ID)
+		} else {
+			if u.PasswordEnv != "" {
+				return errors.New("choose stored password or password_env, not both")
+			}
+			encoded, e := g.store.sealPassword(u.ID, *password)
+			if e != nil {
+				return e
+			}
+			c.UpstreamSecrets[u.ID] = encoded
+		}
+	}
+	if _, ok := c.UpstreamSecrets[u.ID]; ok && u.PasswordEnv != "" {
+		return errors.New("clear the stored password before enabling password_env")
+	}
 	c.Upstreams[u.ID] = u
 	return g.commit(c, event("upstream.save", u.ID, u.Environment, "ok"))
 }
@@ -444,6 +484,7 @@ func (g *Gateway) DeleteUpstream(id string) error {
 	}
 	c := clone(g.cfg)
 	delete(c.Upstreams, id)
+	delete(c.UpstreamSecrets, id)
 	return g.commit(c, event("upstream.delete", id, "", "ok"))
 }
 func (g *Gateway) PutRoute(r Route) error {
@@ -531,7 +572,12 @@ func (g *Gateway) Switch(ctx context.Context, group, env string, timeout time.Du
 		from = rt.route.Active
 		if id, ok := rt.route.Targets[env]; ok {
 			routes = append(routes, rt)
-			targets = append(targets, g.cfg.Upstreams[id])
+			u, e := g.resolveUpstream(g.cfg.Upstreams[id])
+			if e != nil {
+				g.mu.Unlock()
+				return e
+			}
+			targets = append(targets, u)
 		} else {
 			g.mu.Unlock()
 			return errors.New("not every group route has target environment")
@@ -639,7 +685,8 @@ func (g *Gateway) State() State {
 	defer g.mu.Unlock()
 	s := State{Version: g.cfg.Version, Upstreams: []Upstream{}, Routes: []RouteView{}, Audit: []Audit{}}
 	for _, u := range g.cfg.Upstreams {
-		s.Upstreams = append(s.Upstreams, u)
+		_, u.PasswordStored = g.cfg.UpstreamSecrets[u.ID]
+		s.Upstreams = append(s.Upstreams, u.WithoutResolvedPassword())
 	}
 	sort.Slice(s.Upstreams, func(i, j int) bool { return s.Upstreams[i].ID < s.Upstreams[j].ID })
 	for _, rt := range g.runtime {
@@ -655,9 +702,14 @@ func (g *Gateway) State() State {
 func (g *Gateway) ProbeUpstream(ctx context.Context, id string) error {
 	g.mu.Lock()
 	u, ok := g.cfg.Upstreams[id]
+	if !ok || g.closed {
+		g.mu.Unlock()
+		return errors.New("unknown upstream or gateway closed")
+	}
+	u, e := g.resolveUpstream(u)
 	g.mu.Unlock()
-	if !ok {
-		return errors.New("unknown upstream")
+	if e != nil {
+		return e
 	}
 	return Probe(ctx, u)
 }
@@ -668,9 +720,16 @@ func (g *Gateway) StartCapture(id, database string, interval time.Duration) erro
 	g.mu.Lock()
 	u, ok := g.cfg.Upstreams[id]
 	closed := g.closed
+	var resolveErr error
+	if ok && !closed {
+		u, resolveErr = g.resolveUpstream(u)
+	}
 	g.mu.Unlock()
 	if closed || !ok {
 		return errors.New("unknown upstream or gateway closed")
+	}
+	if resolveErr != nil {
+		return resolveErr
 	}
 	if e := g.Queries.Start(u, database, interval); e != nil {
 		return e

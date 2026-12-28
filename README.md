@@ -77,6 +77,18 @@ docker compose up -d --build
 
 Compose publishes the admin and example data-plane ports on host loopback. Use `0.0.0.0:<port>` as the route **container** listen address; use `127.0.0.1:<port>` for bare-metal loopback listeners. To expose additional routes, configure additional Compose port mappings in advance. A route switch never requires a Compose restart. External hosts must be reachable from the container; container localhost is not host localhost. The Compose file is provided but not executed in this environment (Docker unavailable). Configuration is persisted in the `db-gateway-data` volume.
 
+## Encrypted upstream credentials
+
+Optional for existing transparent routes. To store a probe/capture password, generate a stable AES-256 key outside the repository:
+
+```sh
+export DB_GATEWAY_SECRET_KEY="$(openssl rand -base64 32)"
+```
+
+Keep that key in your secret manager or restricted server environment. For Docker, pass `-e DB_GATEWAY_SECRET_KEY`; Compose reads it from the local `.env`. Never commit the key or share it alongside the SQLite backup. Use an HTTPS admin endpoint or a trusted loopback/SSH tunnel when entering passwords.
+
+In Upstreams, enter the actual password in the write-only **Stored password** field, or specify `password_env` instead. State returns only `password_stored: true` for encrypted credentials. Saving with no password field preserves an existing credential; explicitly sending `"password": ""` removes it. The two credential sources are mutually exclusive. On startup, missing/wrong keys or corrupted ciphertext fail closed if secrets exist; existing env-only installations continue without a key. The encrypted value is transactionally stored with configuration and audit, with a fresh nonce and upstream identity as authenticated context. No automatic key rotation; preserve the original key for backup recovery. Do not downgrade a populated encrypted store to an older binary that does not understand encrypted credentials; back up the stopped database before upgrading. This feature does not translate service authentication or database names in transparent mode.
+
 ## First switch
 
 1. In **Upstreams**, add `orders-stg` and `orders-pre`. Select PostgreSQL; enter host:port, environment `stg`/`pre`, probe user/database and an optional secret environment-variable name. Test both connections. `protocol` is recommended; `tcp` only proves connectivity.
@@ -103,7 +115,7 @@ The gateway has no SQL parser and cannot make Redis Cluster/Sentinel redirection
 - Preflight all targets (protocol authentication/PING when enabled). Under one shared admission barrier, stop all new upstream assignments for the group; wait for existing old sessions or force-close them. Pending new sockets wait for up to 30 seconds, then disconnect if not resumed. Recheck all destinations immediately before commit. All route bindings and the success audit are persisted in one SQLite transaction; only then resume traffic. No routing change on failed preflight, drain, or persistence. Force may already have disconnected clients if a later check fails.
 - Existing connections are pinned. A TCP proxy **cannot** know if a query, transaction, cursor, Redis Pub/Sub subscription, or session is actively working. Safe mode therefore waits at socket boundaries, not SQL transaction boundaries; force can interrupt in-flight work. A server can still finish a write it received before a disconnect. No cross-DB transaction, automatic replay, replication or guarantee of zero failed requests. App caches, schema migrations, queues and transaction consistency remain the application's responsibility.
 - Every route has a configurable concurrent socket cap (default 1,024, includes queued admission sockets). Metrics count accepted/rejected, pending, active, dial errors and bytes delivered when sessions end. Client authentication/authorization/rate limits at the database remain essential. Do not accept untrusted network traffic on data-plane ports.
-- Upstream destination identity is immutable while referenced. Create a new target to edit a destination; use group switch, not an in-place active binding update. Delete rejects referenced upstreams and active routes. The UI stores the admin token in tab session storage, never in a database or hard-coded script. Probe passwords live in process env and are never returned by API. All audit events are one administrator identity in this version; no RBAC/multi-user identity.
+- Upstream destination identity is immutable while referenced. Create a new target to edit a destination; use group switch, not an in-place active binding update. Delete rejects referenced upstreams and active routes. The UI stores the admin token in tab session storage, never in a database or hard-coded script. Probe passwords may come from process env or AES-GCM encrypted SQLite storage and are never returned by API. All audit events are one administrator identity in this version; no RBAC/multi-user identity.
 
 ## API
 
@@ -141,6 +153,11 @@ Switch body (safe by default):
 ```
 
 ## Validation
+
+For the optional stored-credential integration test, start fresh password-protected PostgreSQL and MongoDB instances on loopback with username `fixture` (PG database `postgres`, Mongo auth database `admin`, same synthetic password in both). Set `DBGW_REAL_SECRET=1`, `DBGW_FIXTURE_PASSWORD`, `DBGW_SECRET_PG`, and `DBGW_SECRET_MONGO` (the latter two are host:port), then run `go test -run TestRealStoredCredentials -count=1 -v ./internal/gateway`. The test verifies incorrect credentials fail, the correct encrypted credential works, and both still authenticate after reopening the SQLite database. Never set the fixture variables to a project DB.
+
+Run the credential dashboard smoke with `make build; cd qa; npm install; DBGW_BINARY=../bin/db-gateway node credentials-browser.mjs`.
+
 
 ```sh
 make test

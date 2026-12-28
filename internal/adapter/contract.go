@@ -33,7 +33,12 @@ type Adapter interface {
 
 func Credentials(u Upstream) (string, *tls.Config, error) {
 	var password string
-	if u.PasswordEnv != "" {
+	if u.resolvedPassword != nil {
+		if u.PasswordEnv != "" {
+			return "", nil, errors.New("conflicting upstream credentials")
+		}
+		password = *u.resolvedPassword
+	} else if u.PasswordEnv != "" {
 		var ok bool
 		password, ok = os.LookupEnv(u.PasswordEnv)
 		if !ok {
